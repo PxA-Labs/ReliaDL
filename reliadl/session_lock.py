@@ -138,6 +138,17 @@ def _still_named(fd: int, path: Path) -> bool:
     return (named.st_dev, named.st_ino) == (opened.st_dev, opened.st_ino)
 
 
+def _certainly_missing(path: Path) -> bool:
+    """False also if we may not look, as in another user's private directory."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _unlocked(event: str, path: Path, err: OSError) -> None:
     logger.warning(
         event,
@@ -219,7 +230,7 @@ class _Claim:
             raise _busy(self.target)
         if os.path.lexists(path.parent) and not path.parent.is_dir():  # or a dangling link
             raise StorageError(f"{path.parent} is not a directory; remove it", path=str(path.parent))
-        if last.errno in _UNWRITABLE and not os.path.lexists(path):
+        if last.errno in _UNWRITABLE and _certainly_missing(path):
             _unlocked("session_lock.unavailable", path, last)
             return
         raise StorageError(f"Could not lock {path}: {last}", path=str(path), cause=last) from last
