@@ -89,6 +89,8 @@ class SchedulingPolicy:
     manifest: bool = False
     sub_block_repair: bool = False
     warnings: tuple[str, ...] = ()
+    # A resume whose state file already plans every byte: nothing is left to size.
+    layout_final: bool = False
 
     @property
     def adaptive_mirrors(self) -> bool:

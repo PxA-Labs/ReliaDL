@@ -994,7 +994,7 @@ def run_resume(args: argparse.Namespace) -> int:
 
     def report(policy: SchedulingPolicy) -> None:
         _print_policy(policy)
-        if args.chunk_size is not None and not policy.adaptive_chunks:
+        if args.chunk_size is not None and (policy.layout_final or not policy.adaptive_chunks):
             print("[WARN] --chunk-size has no effect: the chunk layout in the state file is kept.")
 
     engine = DownloadEngine(

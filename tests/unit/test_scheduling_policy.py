@@ -21,13 +21,16 @@ from unittest import mock
 
 from reliadl.cli import main as cli_main
 from reliadl.download_engine import PART_SUFFIX, DownloadEngine
+from reliadl.exceptions import DownloadCancelledError, ReliaDLError
 from reliadl.models import (
     ChunkState,
     ChunkStatus,
     DownloadConfig,
     DownloadState,
     DownloadStatus,
+    ProgressReport,
 )
+from reliadl.scheduling import _fixed_partition
 from reliadl.state_manager import StateManager
 from tests.unit.test_download_engine import _RangeServer
 
@@ -278,6 +281,17 @@ class TestResume(_Base):
         self.assertIn("[WARN]", out)
         self.assertIn("sub-block repair=off", out)
 
+    def test_manifest_that_no_longer_covers_the_file_is_not_half_applied(self) -> None:
+        manifest = self.interrupt_manifest()
+        document = json.loads(manifest.read_text(encoding="utf-8"))
+        del document["chunking_topology"]["merkle_tree_root"]
+        document["chunks"] = document["chunks"][:10]
+        document["chunking_topology"]["total_chunks"] = 10
+        manifest.write_text(json.dumps(document), encoding="utf-8")
+        out = self.resume()
+        self.assertIn("does not cover", out)
+        self.assertIn("sub-block repair=off", out)
+
     def interrupt_manifest(self) -> Path:
         manifest = self.manifest()
         self.origin.fail_once = {MB: 404}
@@ -292,6 +306,126 @@ class TestResume(_Base):
 
     def test_default_session_state_keeps_its_old_shape(self) -> None:
         self.assertNotIn("scheduling", self.interrupt())
+
+    def test_adaptive_sizing_asked_for_after_everything_was_planned(self) -> None:
+        self.interrupt()
+        cfg = self.config_file("download:\n  adaptive_chunk_sizing: true\n")
+        out = self.resume("--config", str(cfg), "--chunk-size", "2MB")
+        self.assertIn("chunks=fixed", out)
+        self.assertIn("[WARN] Adaptive chunk sizing has no effect", out)
+        self.assertIn("[WARN] --chunk-size has no effect", out)
+
+    def test_recorded_adaptive_session_with_nothing_left_to_plan(self) -> None:
+        self.write_session(
+            [(0, self.payload_size)], scheduling={"adaptive_chunk_sizing": True}
+        )
+        out = self.resume("--chunk-size", "2MB")
+        self.assertIn("chunks=adaptive", out)
+        self.assertIn("[WARN] Adaptive chunk sizing has no effect", out)
+        self.assertIn("[WARN] --chunk-size has no effect", out)
+
+
+class TestNeverReportSuccessForMissingBytes(_Base):
+    def assert_resume_repairs(self) -> None:
+        self.assertFalse(self.output.exists())
+        code, out = self.cli("resume", "--state-file", str(self.state_path))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.output.read_bytes(), self.payload)
+
+    def shut_down_when(self, reached, **settings) -> None:
+        engines: list[DownloadEngine] = []
+
+        def on_progress(report: ProgressReport) -> None:
+            if reached(report):
+                engines[0].request_shutdown()
+
+        engines.append(
+            DownloadEngine(
+                DownloadConfig(chunk_size_bytes=MB, **settings), progress_callback=on_progress
+            )
+        )
+        asyncio.run(engines[0].download(self.origin.url, self.output))
+
+    def test_shutdown_with_one_worker_is_a_cancellation(self) -> None:
+        for adaptive in (False, True):
+            with self.subTest(adaptive=adaptive):
+                with self.assertRaises(DownloadCancelledError):
+                    self.shut_down_when(
+                        lambda r: r.chunks_complete >= 3,
+                        max_parallel_workers=1,
+                        adaptive_chunk_sizing=adaptive,
+                    )
+                self.assert_resume_repairs()
+                self.output.unlink()
+
+    def test_shutdown_after_the_last_byte_still_succeeds(self) -> None:
+        for workers in (1, 4):
+            for adaptive in (False, True):
+                with self.subTest(workers=workers, adaptive=adaptive):
+                    self.shut_down_when(
+                        lambda r: r.downloaded_bytes == r.total_bytes,
+                        max_parallel_workers=workers,
+                        adaptive_chunk_sizing=adaptive,
+                    )
+                    self.assertEqual(self.output.read_bytes(), self.payload)
+                    self.assertFalse(self.state_path.exists())
+                    self.output.unlink()
+
+    def test_manifest_that_does_not_cover_the_file_is_rejected(self) -> None:
+        def overlap(chunks: list) -> list:
+            chunks[3]["start_byte"] -= 1
+            chunks[3]["size_bytes"] += 1
+            return chunks
+
+        defects = {
+            "gap": lambda chunks: chunks[:5] + chunks[6:],
+            "overlap": overlap,
+            "short tail": lambda chunks: chunks[:10],
+        }
+        for name, damage in defects.items():
+            with self.subTest(name):
+                path = self.manifest()
+                document = json.loads(path.read_text(encoding="utf-8"))
+                del document["chunking_topology"]["merkle_tree_root"]
+                document["chunks"] = damage(document["chunks"])
+                document["chunking_topology"]["total_chunks"] = len(document["chunks"])
+                path.write_text(json.dumps(document), encoding="utf-8")
+
+                code, out = self.download("--manifest", str(path))
+                self.assertEqual(code, 1, out)
+                self.assertIn("does not cover", out)
+                self.assertFalse(self.output.exists())
+                self.assertEqual(self.origin.ranged_bytes_served, 0)
+
+    def test_a_faulty_plan_fails_and_resume_repairs_it(self) -> None:
+        """Stands in for any future planning bug: the check at the end must catch it."""
+
+        def overlapping(size: int, chunk: int) -> list[ChunkState]:
+            chunks = _fixed_partition(size, chunk)
+            chunks[3].start_byte -= 1
+            return chunks
+
+        defects = {
+            "hole": lambda size, chunk: _fixed_partition(size, chunk)[:5]
+            + _fixed_partition(size, chunk)[6:],
+            "short tail": lambda size, chunk: _fixed_partition(size, chunk)[:10],
+            "overlap": overlapping,
+        }
+        for name, plan in defects.items():
+            with self.subTest(name):
+                with mock.patch("reliadl.scheduling._fixed_partition", plan):
+                    with self.assertRaisesRegex(ReliaDLError, "do not cover"):
+                        self.engine_run(chunk_size_bytes=MB)
+                self.assert_resume_repairs()
+                self.output.unlink()
+
+
+class TestEmptyFile(_Base):
+    payload_size = 0
+
+    def test_zero_byte_file_downloads(self) -> None:
+        self.engine_run()
+        self.assertEqual(self.output.read_bytes(), b"")
 
 
 if __name__ == "__main__":

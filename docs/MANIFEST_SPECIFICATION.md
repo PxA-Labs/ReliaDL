@@ -266,7 +266,8 @@ reliadl download \
 
 The manifest supplies the chunk partition, so the engine adopts those boundaries
 and `--adaptive-chunks` and `--chunk-size` are rejected — the digests are computed
-over these specific ranges. With sub-block digests present, a corrupt chunk is abandoned at
+over these specific ranges. The chunks must cover the file exactly; a manifest with
+a gap, an overlap or a short tail is rejected before any file data is requested. With sub-block digests present, a corrupt chunk is abandoned at
 the first bad 64 KB block and only the remainder is re-requested.
 
 ### 6.5 Verify a manifest and a local file

@@ -32,6 +32,7 @@ from reliadl.exceptions import (
     DownloadCancelledError,
     FileHashMismatchError,
     HTTPError,
+    ManifestError,
     NetworkError,
     PreconditionFailedError,
     RangeNotSupportedError,
@@ -98,6 +99,41 @@ class RemoteFileInfo:
         if self.etag and not self.etag.startswith("W/"):
             return self.etag
         return self.last_modified
+
+
+def _covers_file(chunks: Sequence[ChunkState], file_size: int) -> bool:
+    """True when the chunk ranges tile ``[0, file_size)``: no gap, overlap or excess."""
+    covered = 0
+    for chunk in sorted(chunks, key=lambda c: c.start_byte):
+        if chunk.start_byte != covered or chunk.end_byte < chunk.start_byte:
+            return False
+        covered = chunk.end_byte + 1
+    return covered == file_size
+
+
+def _is_complete(state: DownloadState) -> bool:
+    """True only when every byte of the file belongs to a successfully fetched chunk."""
+    return all(c.status.is_successful for c in state.chunks) and _covers_file(
+        state.chunks, state.file_size
+    )
+
+
+def _drop_conflicting_chunks(state: DownloadState) -> None:
+    """
+    Discard chunks that overlap an earlier one or fall outside the file.
+
+    Their ranges then count as missing and are planned again; kept as they are,
+    the session could never pass the completeness check.
+    """
+    kept: list[ChunkState] = []
+    covered = 0
+    for chunk in sorted(state.chunks, key=lambda c: c.start_byte):
+        if covered <= chunk.start_byte <= chunk.end_byte < state.file_size:
+            kept.append(chunk)
+            covered = chunk.end_byte + 1
+    if len(kept) != len(state.chunks):
+        logger.warning("state.conflicting_chunks_dropped", chunks=len(state.chunks) - len(kept))
+        state.chunks = sorted(kept, key=lambda c: c.index)
 
 
 def _add_missing_chunks(state: DownloadState, chunk_size: int, *, fill_tail: bool) -> int:
@@ -369,6 +405,7 @@ class DownloadEngine:
             writer = SparseFileWriter(part_path, state.file_size, check_disk_space=False)
             await asyncio.to_thread(self._revalidate_chunks, state, writer)
             state.status = DownloadStatus.DOWNLOADING
+            _drop_conflicting_chunks(state)
             policy = self._resume_policy(state)
             # A resumed session keeps the boundaries already recorded in the
             # state file; adaptive sizing only applies to the part of the file
@@ -457,18 +494,31 @@ class DownloadEngine:
                 matching = {c.index for c in entries if (c.index, c.start_byte, c.end_byte) in ranges}
                 self._sub_blocks = {i: d for i, d in self._sub_blocks.items() if i in matching}
             except (ReliaDLError, OSError) as err:
+                self._sub_blocks = {}  # a rejected manifest may have been partly read
                 load_error = f"Manifest {manifest_path} could not be loaded, so localized repair is off: {err}"
+        # Sizing can only act on bytes no chunk has been planned for yet.
+        unplanned = max((c.end_byte + 1 for c in state.chunks), default=0) < state.file_size
+        was_adaptive = bool(recorded.get("adaptive_chunk_sizing"))
+        wants_adaptive = was_adaptive or self._config.adaptive_chunk_sizing
         policy = resolve_policy(
             origin_url=state.url,
-            adaptive_chunks=self._config.adaptive_chunk_sizing or bool(recorded.get("adaptive_chunk_sizing")),
+            # With nothing left to size, report how the layout was planned.
+            adaptive_chunks=wants_adaptive if unplanned or from_manifest else was_adaptive,
             adaptive_mirrors=self._config.adaptive_mirror_routing
             or bool(recorded.get("adaptive_mirror_routing")),
             mirrors=mirrors,
             manifest=from_manifest,
             sub_block_repair=bool(self._sub_blocks),
         )
+        warnings = list(policy.warnings)
+        if wants_adaptive and not unplanned and not from_manifest:
+            warnings.append(
+                "Adaptive chunk sizing has no effect: the state file already plans every byte, "
+                "so its chunk layout is kept."
+            )
         if load_error:
-            policy = replace(policy, warnings=(*policy.warnings, load_error))
+            warnings.append(load_error)
+        policy = replace(policy, warnings=tuple(warnings), layout_final=not unplanned)
         self.scheduling_policy = policy
         state.scheduling = self._recorded_scheduling(policy, manifest_path if from_manifest else None)
         return policy
@@ -531,6 +581,12 @@ class DownloadEngine:
             )
             if entry.sub_blocks:
                 self._sub_blocks[entry.index] = list(entry.sub_blocks)
+        if not _covers_file(chunks, file_size):
+            raise ManifestError(
+                f"Manifest {path} does not cover the {file_size}-byte file exactly: "
+                "its chunks leave a gap, overlap or stop short",
+                manifest_path=str(path),
+            )
         logger.info(
             "manifest.loaded",
             path=str(path),
@@ -606,20 +662,26 @@ class DownloadEngine:
         try:
             running = set(workers)
             while running:
-                await asyncio.wait({*running, shutdown_waiter}, return_when=asyncio.FIRST_COMPLETED)
+                waiting = running if shutdown_waiter.done() else {*running, shutdown_waiter}
+                await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
                 running = {w for w in workers if not w.done()}
                 failed = next((w for w in workers if w.done() and not w.cancelled() and w.exception()), None)
                 if failed is not None:
                     await self._stop_workers(workers)
                     self._checkpoint_interrupted(state, state_path, writer, status=DownloadStatus.FAILED)
                     raise failed.exception()  # type: ignore[misc]
-                if running and self._shutdown.is_set():
-                    await self._stop_workers(workers)
-                    self._checkpoint_interrupted(state, state_path, writer)
-                    raise DownloadCancelledError(
-                        f"Download interrupted; resume with: reliadl resume --state-file {state_path}",
-                        state_file=str(state_path),
-                    )
+                # Once every byte is in, let the workers finish on their own.
+                if self._shutdown.is_set() and not _is_complete(state):
+                    break
+            # Also reached when the last worker saw the shutdown and returned
+            # before this loop did.
+            if self._shutdown.is_set() and not _is_complete(state):
+                await self._stop_workers(workers)
+                self._checkpoint_interrupted(state, state_path, writer)
+                raise DownloadCancelledError(
+                    f"Download interrupted; resume with: reliadl resume --state-file {state_path}",
+                    state_file=str(state_path),
+                )
         except asyncio.CancelledError:
             await self._stop_workers(workers)
             self._checkpoint_interrupted(state, state_path, writer)
@@ -1000,6 +1062,15 @@ class DownloadEngine:
     ) -> DownloadResult:
         await asyncio.to_thread(writer.sync)
         writer.close()
+        # The last line of defence, whatever produced the plan: without an
+        # expected hash nothing below would notice a missing range.
+        if not _is_complete(state):
+            state.status = DownloadStatus.FAILED
+            self._state_manager.save(state, state_path)
+            raise ReliaDLError(
+                "Fetched chunks do not cover the file exactly, so it was not saved; "
+                f"complete it with: reliadl resume --state-file {state_path}"
+            )
         part_path = writer.target_path
         output = Path(state.target_path)
 

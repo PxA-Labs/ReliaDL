@@ -122,7 +122,7 @@ reliadl resume --state-file STATE_FILE_PATH
 
 Before continuing, the remote file is probed again: if its size or `ETag` has changed, the resume is refused. Every chunk the state file marks complete is re-hashed from `<output>.part`, and any that no longer match are downloaded again.
 
-`resume` takes no scheduling flags. It restores what the state file records: adaptive chunk sizing, mirror routing with its mirror URLs, and the manifest path (for localized repair; if that file cannot be loaded, a warning says so and whole-chunk hashes are still checked). A configuration file can add a policy or replace the mirror list, but cannot switch a recorded one off. State files written by earlier releases record none of this and resume with the configured settings. A state file that does record it cannot be read by earlier releases; default sessions are unaffected.
+`resume` takes no scheduling flags. It restores what the state file records: adaptive chunk sizing, mirror routing with its mirror URLs, and the manifest path (for localized repair; if that file cannot be loaded, a warning says so and whole-chunk hashes are still checked). A configuration file can add a policy or replace the mirror list, but cannot switch a recorded one off; adaptive sizing has nothing to do once the state file plans every byte, and a warning says so. State files written by earlier releases record none of this and resume with the configured settings. A state file that does record it cannot be read by earlier releases; default sessions are unaffected.
 
 **Example**:
 ```bash
