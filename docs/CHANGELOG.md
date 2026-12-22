@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **cli**: Make sub-block localization reachable from the command line
 
 ### Bug Fixes
+- **state**: Recovery from a damaged state file no longer overwrites the good backup, and continues even if the repair cannot be written
+- **state**: Deeply nested or non-finite state files are reported as corrupt instead of crashing
+- **engine**: A false `Content-Length: 0` from `HEAD` no longer produces an empty file, and encoded range replies are refused
+- **engine**: A failed `fsync` at teardown is logged, keeps the original error, and no longer lets the state claim unsynced chunks
+- **engine**: Redirect loops are not retried, and an interrupted single stream no longer claims to have removed files it kept
+- **cli**: The live display marks a stalled transfer, restores every redirected stream, and names a file that blocks `.ReliaDL`
 - **packaging**: Sync Dockerfile, reliadl.spec, and mkdocs.yml with master and reliadl package structure
 - **ci**: Resolve template variables for nFPM in packages.yml
 - **packaging**: Remove Markdown changelog parsing from nFPM spec and bundle as doc

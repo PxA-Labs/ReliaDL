@@ -124,6 +124,8 @@ ReliaDLError (base)
 | HTTP 4xx (not 408/429) | Mark ABANDONED immediately (non-retryable) |
 | Hash mismatch | Delete chunk file, mark FAILED, retry |
 | Chunk size mismatch | Treat as corruption, mark FAILED, retry |
+| Range sent with a `Content-Encoding` other than `identity` | Fail without retrying |
+| Redirect loop (too many redirects) | Fail without retrying |
 
 ### 2.3 Single-Stream Fallback
 
@@ -141,7 +143,8 @@ ReliaDLError (base)
 |---|---|
 | State file write fails | Retry write to different temp file name |
 | Atomic rename fails | Fall back to write-in-place (less safe) |
-| State file JSON parse error | Attempt recovery from backup state file |
+| State file unreadable as JSON, nested too deeply, or with a non-finite number | Use the backup state file. It is never overwritten by the recovery, or by a damaged primary; if the repaired primary cannot be written, the recovered state is still used and a warning is logged |
+| `fsync` of the partial file fails | Log it, report the error that ended the session, and save a state that claims only chunks an earlier `fsync` confirmed |
 | State file version mismatch | Attempt migration; if impossible, error out |
 
 ### 2.5 File Assembly

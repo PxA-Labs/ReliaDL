@@ -71,10 +71,10 @@ reliadl download --url URL --output OUTPUT_PATH [OPTIONS]
 | `--expected-hash`, `--sha256` | No | Expected SHA-256 of the whole file; the download fails if it does not match |
 | `--workers`, `-j` | No | Parallel connections, 1–32 (default: `download.max_parallel_workers`, 4) |
 | `--chunk-size` | No | Chunk size such as `8MB`, 1MB–256MB (default: `download.chunk_size`) |
-| `--limit-rate` | No | Bandwidth cap per second such as `10MB`; `0` is unlimited |
+| `--limit-rate` | No | Bandwidth cap per second such as `10MB`; `0` is unlimited. It bounds the sustained rate: the first second's worth may arrive at once |
 | `--config` | No | Path to a ReliaDL YAML configuration file |
 
-**How it works**: the server is probed with `HEAD` (or a one-byte range `GET` if `HEAD` is refused) for its size, `Accept-Ranges`, and `ETag`. The file is split into chunks, and a pool of workers fetches them concurrently with `Range` requests, retrying transient failures (timeouts, resets, 429, 5xx) with exponential backoff. Bytes are written straight into a pre-allocated `<output>.part` file and each chunk is SHA-256 hashed as it streams. After every chunk completes, the session is checkpointed to `.ReliaDL/<name>.state` next to the output. When all chunks are done the whole file is hashed and `<output>.part` is renamed to the output path.
+**How it works**: the server is probed with `HEAD` (or a one-byte range `GET` if `HEAD` is refused) for its size, `Accept-Ranges`, and `ETag`; a length of zero from `HEAD` is confirmed with a `GET`. The file is split into chunks, and a pool of workers fetches them concurrently with `Range` requests, retrying transient failures (timeouts, resets, 429, 5xx) with exponential backoff. A redirect loop is not retried, and a range sent with a `Content-Encoding` other than `identity` is refused. Bytes are written straight into a pre-allocated `<output>.part` file and each chunk is SHA-256 hashed as it streams. Periodically, and when it stops, the session is checkpointed to `.ReliaDL/<name>.state` next to the output. When all chunks are done the whole file is hashed and `<output>.part` is renamed to the output path.
 
 **Servers without byte ranges**: when the probe finds no range support or no file size, or the server advertises ranges but answers the first ones with the whole file, the download falls back to one plain `GET` from `--url`. A `[WARN]` line says so. In this mode:
 
@@ -84,11 +84,11 @@ reliadl download --url URL --output OUTPUT_PATH [OPTIONS]
 - If the server sends no length (for example with chunked encoding) and there is no expected hash or manifest, a clean end of the stream is the only sign that the file is whole. The download succeeds with `[WARN] Completeness not confirmed`, and `DownloadResult.completeness_confirmed` is `False`. Free disk space cannot be checked in advance either.
 - A response with a `Content-Encoding` such as `gzip` is refused, because `identity` was requested and the saved bytes would not be the file's.
 
-**Progress**: progress is written to standard error; results and log records keep going to standard output. On a terminal it is a live display (bar, speed, ETA, elapsed time, active workers, and a matrix of chunk states: done, active, waiting, failed or retrying). With many chunks, one cell stands for several, and the matrix never exceeds four rows. It covers the chunks planned so far, which with `--adaptive-chunks` is not yet the whole file. Log lines that would land on the terminal are printed above the display. When standard error is not a terminal, or `TERM` is `dumb` or `unknown`, a plain `progress:` line is written instead: at the start, about every 5 seconds while data arrives, and at the end. `NO_COLOR` removes the colours. When the server has not declared a size, only the bytes received, speed and elapsed time are shown.
+**Progress**: progress is written to standard error; results and log records keep going to standard output. On a terminal it is a live display (bar, speed, ETA, elapsed time, active workers, and a matrix of chunk states: done, active, waiting, failed or retrying). With many chunks, one cell stands for several, and the matrix never exceeds four rows. It covers the chunks planned so far, which with `--adaptive-chunks` is not yet the whole file. Log lines that would land on the terminal are printed above the display. When standard error is not a terminal, or `TERM` is `dumb` or `unknown`, a plain `progress:` line is written instead: at the start, about every 5 seconds while data arrives, and at the end. `NO_COLOR` removes the colours. When the server has not declared a size, only the bytes received, speed and elapsed time are shown. If no data arrives for 3 seconds, the live display shows `stalled`, a speed of zero and no ETA until it does.
 
 **One session per output**: `download`, `resume` and `clean` hold a lock on `.ReliaDL/<name>.lock` beside the output for as long as they work on it. A second one for the same file, however its path is spelled, fails at once with exit status `1` and changes nothing. The lock file is removed when the session ends. One left by a killed process blocks nothing; the next session or `clean --yes` removes it. Where the filesystem has no locks, or the directory cannot be written, sessions run unlocked and print a `session_lock` warning; do not start two for one output there. Sessions run by older releases hold no lock. On Windows the lock uses `msvcrt.locking`.
 
-**Interrupting**: `Ctrl+C` (or `SIGTERM`) stops the transfer, saves the checkpoint, prints the `resume` command, and exits with status `130`. A single-stream download has no checkpoint and starts over next time.
+**Interrupting**: `Ctrl+C` (or `SIGTERM`) stops the transfer, saves the checkpoint, prints the `resume` command, and exits with status `130`. A single-stream download has no checkpoint and starts over next time; the message says whether its partial file was removed, or nothing was written and an earlier session's files were kept.
 
 **Example**:
 ```bash
@@ -205,7 +205,7 @@ The finished output file is never removed. The names come from `OUTPUT_PATH`; th
 - a `download` or `resume` is running on it (see "One session per output" in 3.1). Do not rely on this where the filesystem has no locks or an older ReliaDL release is running
 - a state file or its backup cannot be read
 
-If a deletion fails, `clean` stops, says what was removed and what remains, and exits `1`; the state file is deleted last, so running it again can finish. Temporary files left by a crash during a save (`<name>.state.tmp.*`) are not removed.
+If a deletion fails, `clean` stops, says what was removed and what remains, and exits `1`; the state file is deleted last, so running it again can finish. Temporary files left by a crash during a save (`<name>.state.tmp.*`, `<name>.state.bak.tmp.*`) are not removed.
 
 ---
 
