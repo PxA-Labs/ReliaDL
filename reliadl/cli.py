@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
+from reliadl._version import __version__
 from reliadl.adapters.proxy_adapter import ProxyConfig, ProxyTunnel
 from reliadl.config import format_size, get_download_config, parse_size
 from reliadl.download_engine import DownloadEngine
@@ -48,10 +49,6 @@ from reliadl.models import DownloadConfig, DownloadResult, ProgressReport
 from reliadl.state_manager import StateManager
 
 logger = get_logger("reliadl.cli")
-
-# Semantic version following https://semver.org
-__version__ = "0.3.0"
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Benchmark Command Implementation

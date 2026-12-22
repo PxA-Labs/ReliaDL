@@ -40,7 +40,7 @@ Global options apply across all CLI subcommands:
 Example:
 ```bash
 reliadl --version
-# Output: reliadl 0.3.0
+# Output: reliadl 0.4.0
 
 reliadl --verbose doctor
 ```
