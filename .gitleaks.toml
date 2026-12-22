@@ -1,0 +1,31 @@
+# gitleaks configuration, used by .github/workflows/secret-scan.yml.
+# Run locally with: gitleaks dir . && gitleaks git --log-opts=HEAD .
+
+title = "ReliaDL"
+
+[extend]
+useDefault = true
+
+# The default rules have no Mem0 rule. Their generic one caught only some of
+# the places a key leaked from here (see docs/SECURITY.md) and missed the
+# copies in the built site. Keep the pattern identical to MEM0_KEY in
+# scripts/check_secrets.py.
+[[rules]]
+id = "mem0-api-key"
+description = "Mem0 API key"
+regex = '''\b(m0-[A-Za-z0-9]{20,})'''
+keywords = ["m0-"]
+
+# The credentials AWS publishes for its Signature Version 4 examples, which the
+# S3 tests and documentation reproduce. Exact values only, never whole files.
+# The default rules currently skip them too; this keeps that true across
+# gitleaks upgrades. (The Azure tests derive their account key at runtime, so
+# there is no Azure value to allow.)
+[[allowlists]]
+description = "AWS documentation example credentials"
+regexTarget = "secret"
+regexes = [
+    '''^AKIAIOSFODNN7EXAMPLE$''',
+    '''^wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY$''',
+    '''^wJalrXUtnFEMI/K7MDENG\+bPxRfiCYEXAMPLEKEY$''',
+]

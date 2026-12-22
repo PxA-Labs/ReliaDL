@@ -1,0 +1,21 @@
+# Known findings in git history: the Mem0 key once committed to docs/agents.md
+# (issue #139, docs/SECURITY.md). Each line is commit:file:rule:line and holds no
+# part of the value. Ignoring them stops the history scan failing forever; it
+# does not make the key safe. Only revoking it does that.
+#
+# Never add an entry to get a new commit past the scan.
+
+# docs/agents.md, in the history of master and of tags v0.1.0 to v0.3.0
+ac4f776bbe4cbe0d96a8f2f3644287a7ae8402ad:docs/agents.md:mem0-api-key:28
+ac4f776bbe4cbe0d96a8f2f3644287a7ae8402ad:docs/agents.md:mem0-api-key:53
+
+# Site pages built from it, in the history of the gh-pages branch
+29b6776b52a87110b5a1a9f8c3d12acbc130f07d:agents/index.html:mem0-api-key:4
+29b6776b52a87110b5a1a9f8c3d12acbc130f07d:agents/index.html:mem0-api-key:13
+29b6776b52a87110b5a1a9f8c3d12acbc130f07d:search/search_index.json:mem0-api-key:1
+4cd03ce0892b7a762828a34b52925ef34a0f8ff9:search/search_index.json:mem0-api-key:1
+a4f0ff766ced10d550ac74938dfe8f143db65cc1:search/search_index.json:mem0-api-key:1
+ed3f0c5d95128b311dfb4b1208bbd664b52ffb1e:search/search_index.json:mem0-api-key:1
+67249248698eb34b20f66c3e45c2eb8905a9a624:search/search_index.json:mem0-api-key:1
+522e70bec3357020d6204cf4aad017dfc9ce4d7a:search/search_index.json:mem0-api-key:1
+e667a5118c2bdda8c9309dae006cc5bbaf22a64f:search/search_index.json:mem0-api-key:1
