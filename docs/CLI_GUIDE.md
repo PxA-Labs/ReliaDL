@@ -86,6 +86,8 @@ reliadl download --url URL --output OUTPUT_PATH [OPTIONS]
 
 **Progress**: progress is written to standard error; results and log records keep going to standard output. On a terminal it is a live display (bar, speed, ETA, elapsed time, active workers, and a matrix of chunk states: done, active, waiting, failed or retrying). With many chunks, one cell stands for several, and the matrix never exceeds four rows. It covers the chunks planned so far, which with `--adaptive-chunks` is not yet the whole file. Log lines that would land on the terminal are printed above the display. When standard error is not a terminal, or `TERM` is `dumb` or `unknown`, a plain `progress:` line is written instead: at the start, about every 5 seconds while data arrives, and at the end. `NO_COLOR` removes the colours. When the server has not declared a size, only the bytes received, speed and elapsed time are shown.
 
+**One session per output**: `download`, `resume` and `clean` hold a lock on `.ReliaDL/<name>.lock` beside the output for as long as they work on it. A second one for the same file, however its path is spelled, fails at once with exit status `1` and changes nothing. The lock file is removed when the session ends. One left by a killed process blocks nothing; the next session or `clean --yes` removes it. Where the filesystem has no locks, sessions run unlocked, so do not start two for one output there. Sessions run by older releases hold no lock. On Windows the lock uses `msvcrt.locking`; that path has not been tested.
+
 **Interrupting**: `Ctrl+C` (or `SIGTERM`) stops the transfer, saves the checkpoint, prints the `resume` command, and exits with status `130`. A single-stream download has no checkpoint and starts over next time.
 
 **Example**:
@@ -192,6 +194,7 @@ Without `--yes` nothing is deleted: the files that would be removed are listed. 
 
 - `<output>.part`
 - `.ReliaDL/<name>.state` and `.ReliaDL/<name>.state.bak`, next to the output
+- `.ReliaDL/<name>.lock`, if a session that did not finish left it
 - the `.ReliaDL` folder, only if that leaves it empty
 
 The finished output file is never removed. The names come from `OUTPUT_PATH`; the state file is read only to confirm that the session belongs to it. `clean` removes nothing and exits `1` when:
@@ -199,7 +202,8 @@ The finished output file is never removed. The names come from `OUTPUT_PATH`; th
 - a `.part` file exists but no state file ties it to the output (for example, one left by a killed single-stream download). Delete it yourself if you know what it is
 - the state is unreadable, or records another output or another partial file
 - the output, the state folder or one of the files is a symlink, or one of the files is not a regular file
-- a download is running on it. On Linux and macOS a running session holds an advisory lock on the `.part` file; on Windows an open file cannot be deleted. A download run by an older ReliaDL release holds no lock, and some network filesystems have none, so do not clean a target you know is still downloading
+- a `download` or `resume` is running on it (see "One session per output" in 3.1). Do not rely on this where the filesystem has no locks or an older ReliaDL release is running
+- a state file or its backup cannot be read
 
 If a deletion fails, `clean` stops, says what was removed and what remains, and exits `1`; the state file is deleted last, so running it again can finish. Temporary files left by a crash during a save (`<name>.state.tmp.*`) are not removed.
 

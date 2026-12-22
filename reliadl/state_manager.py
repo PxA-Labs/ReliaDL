@@ -245,6 +245,30 @@ class StateManager:
                     )
             raise primary_err
 
+    def load_readonly(self, state_path: Union[str, Path]) -> tuple[DownloadState, bool]:
+        """
+        Load a state file without writing anything, falling back to its backup.
+
+        ``load`` with ``auto_recover`` repairs the primary file and rotates the
+        damaged one over the backup, which a diagnostic, or a session that does
+        not yet hold the target, must not do.
+
+        Returns:
+            The state, and whether it came from the backup.
+        """
+        try:
+            return self.load(state_path, auto_recover=False), False
+        except (StateNotFoundError, StateCorruptedError) as primary_error:
+            resolved = Path(state_path).resolve()
+            backup_path = resolved.with_name(f"{resolved.name}.bak")
+            if backup_path.is_file():
+                try:
+                    return self.load(backup_path, auto_recover=False), True
+                except StateCorruptedError:
+                    pass
+            # The primary's error is the more useful of the two.
+            raise primary_error
+
     def _load_file(self, file_path: Path) -> DownloadState:
         """Helper to read and parse a single state file."""
         try:

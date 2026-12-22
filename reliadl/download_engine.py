@@ -16,6 +16,7 @@ An origin that cannot serve ranges is fetched with one plain GET instead (see
 from __future__ import annotations
 
 import asyncio
+import errno
 import importlib.util
 import os
 import random
@@ -72,7 +73,7 @@ from reliadl.scheduling import (
     resolve_policy,
     single_stream_policy,
 )
-from reliadl.part_lock import hold_part_file
+from reliadl.session_lock import lock_target
 from reliadl.settle import settle, settle_in_thread
 from reliadl.single_stream import SingleStreamFetch
 from reliadl.sparse_writer import SparseFileWriter
@@ -285,8 +286,17 @@ class DownloadEngine:
         output_path: Union[str, Path],
         expected_hash: Optional[str] = None,
     ) -> DownloadResult:
-        """Download ``url`` to ``output_path``, starting a fresh session."""
+        """
+        Download ``url`` to ``output_path``, starting a fresh session.
+
+        Raises:
+            TargetBusyError: another session is working on ``output_path``.
+        """
         output = Path(output_path).resolve()
+        with lock_target(output):
+            return await self._download(url, output, expected_hash)
+
+    async def _download(self, url: str, output: Path, expected_hash: Optional[str]) -> DownloadResult:
         part_path = output.with_name(output.name + PART_SUFFIX)
         expected = normalize_hash(expected_hash) if expected_hash else None
 
@@ -346,8 +356,7 @@ class DownloadEngine:
             )
             state_path = self._state_manager.get_state_path(output)
             try:
-                with hold_part_file(writer.target_path):
-                    return await self._run(client, info, state, state_path, writer)
+                return await self._run(client, info, state, state_path, writer)
             except RangeNotSupportedError as err:
                 # Starting over is only right when nothing is lost by it. A
                 # finished chunk proves the server can do ranges, so that session
@@ -483,8 +492,19 @@ class DownloadEngine:
             await settle(asyncio.gather(task, return_exceptions=True))
 
     async def resume(self, state_path: Union[str, Path]) -> DownloadResult:
-        """Continue the session recorded in ``state_path``."""
+        """
+        Continue the session recorded in ``state_path``.
+
+        Raises:
+            TargetBusyError: another session is working on the same output.
+        """
         path = Path(state_path).resolve()
+        # Read without repairing anything until the target is this session's.
+        target = Path(self._state_manager.load_readonly(path)[0].target_path)
+        with lock_target(target):
+            return await self._resume(path)
+
+    async def _resume(self, path: Path) -> DownloadResult:
         state = self._state_manager.load(path)
         self._shutdown.clear()
         part_path = Path(state.output_path or state.target_path + PART_SUFFIX)
@@ -515,29 +535,28 @@ class DownloadEngine:
                 for chunk in state.chunks:
                     self._reset_chunk(chunk)
             writer = SparseFileWriter(part_path, state.file_size, check_disk_space=False)
-            with hold_part_file(writer.target_path):
-                try:
-                    await asyncio.to_thread(self._revalidate_chunks, state, writer)
-                except BaseException:
-                    # Re-hashing can take minutes, so a cancelled resume does not wait
-                    # for it: closing the writer makes its next read fail instead.
-                    await settle_in_thread(writer.close)
-                    raise
-                state.status = DownloadStatus.DOWNLOADING
-                _drop_conflicting_chunks(state)
-                policy = self._resume_policy(state)
-                # A resumed session keeps the boundaries already recorded in the
-                # state file; adaptive sizing only applies to the part of the file
-                # that was never planned, so the planner starts past what the
-                # earlier session covered.
-                planned_through = _add_missing_chunks(
-                    state, state.chunk_size, fill_tail=not policy.adaptive_chunks
-                )
-                self._scheduler = self._build_scheduler(state.url, state.file_size, policy)
-                self._scheduler.advance_to(
-                    planned_through, max((c.index for c in state.chunks), default=-1) + 1
-                )
-                return await self._run(client, info, state, path, writer)
+            try:
+                await asyncio.to_thread(self._revalidate_chunks, state, writer)
+            except BaseException:
+                # Re-hashing can take minutes, so a cancelled resume does not wait
+                # for it: closing the writer makes its next read fail instead.
+                await settle_in_thread(writer.close)
+                raise
+            state.status = DownloadStatus.DOWNLOADING
+            _drop_conflicting_chunks(state)
+            policy = self._resume_policy(state)
+            # A resumed session keeps the boundaries already recorded in the
+            # state file; adaptive sizing only applies to the part of the file
+            # that was never planned, so the planner starts past what the
+            # earlier session covered.
+            planned_through = _add_missing_chunks(
+                state, state.chunk_size, fill_tail=not policy.adaptive_chunks
+            )
+            self._scheduler = self._build_scheduler(state.url, state.file_size, policy)
+            self._scheduler.advance_to(
+                planned_through, max((c.index for c in state.chunks), default=-1) + 1
+            )
+            return await self._run(client, info, state, path, writer)
 
     async def probe(self, client: httpx.AsyncClient, url: str) -> RemoteFileInfo:
         """
@@ -1247,6 +1266,8 @@ class DownloadEngine:
         except FileNotFoundError:
             pass  # a single stream usually has no earlier session to clean up
         except OSError as exc:
+            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                return  # holds this session's lock file, or another session's files
             logger.debug("download.cleanup_state_dir_failed", path=str(state_path.parent), error=str(exc))
 
     def _build_client(self) -> httpx.AsyncClient:

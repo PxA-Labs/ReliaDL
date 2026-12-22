@@ -19,10 +19,10 @@ from typing import Any, Optional
 
 from reliadl.config import format_size
 from reliadl.download_engine import PART_SUFFIX
-from reliadl.exceptions import ReliaDLError, StateCorruptedError, StateNotFoundError
+from reliadl.exceptions import ReliaDLError, StateCorruptedError, StateNotFoundError, TargetBusyError
 from reliadl.logger import redact_credentials
 from reliadl.models import DownloadState
-from reliadl.part_lock import PartFileInUse, claim_part_file
+from reliadl.session_lock import lock_target
 from reliadl.state_manager import StateManager
 
 # What a damaged or foreign file raises while being parsed or summarised.
@@ -30,29 +30,8 @@ MALFORMED = (AttributeError, KeyError, TypeError, ValueError)
 
 
 def load_state_readonly(state_path: Path) -> tuple[DownloadState, bool]:
-    """
-    Load a state file without writing anything, falling back to its backup.
-
-    ``StateManager.load`` with ``auto_recover`` repairs the primary file and
-    rotates the damaged one over the backup. A diagnostic must leave the
-    evidence as it found it, so each file is read with recovery switched off.
-
-    Returns:
-        The state, and whether it came from the backup.
-    """
-    manager = StateManager()
-    try:
-        return manager.load(state_path, auto_recover=False), False
-    except (StateNotFoundError, StateCorruptedError) as primary_error:
-        resolved = state_path.resolve()
-        backup_path = resolved.with_name(f"{resolved.name}.bak")
-        if backup_path.is_file():
-            try:
-                return manager.load(backup_path, auto_recover=False), True
-            except StateCorruptedError:
-                pass
-        # The primary's error is the more useful of the two.
-        raise primary_error
+    """Read a saved session, or its backup, leaving both as they are."""
+    return StateManager().load_readonly(state_path)
 
 
 def state_report(state_path: Path, state: DownloadState, recovered: bool) -> dict[str, Any]:
@@ -276,7 +255,7 @@ def _plan_removal(paths: SessionPaths) -> tuple[list[Path], list[str]]:
     return remove, notes
 
 
-def _delete(files: list[Path], state_dir: Path) -> int:
+def _delete(files: list[Path]) -> int:
     for position, path in enumerate(files):
         try:
             path.unlink()
@@ -290,11 +269,41 @@ def _delete(files: list[Path], state_dir: Path) -> int:
                 print("A file that is open in a running download cannot be removed.")
             return 1
         print(f"Removed: {path}")
+    return 0
+
+
+def _clean_locked(paths: SessionPaths, *, remove: bool) -> int:
+    """List or delete the target's files while no session can be using them."""
+    state_dir = paths.state.parent
+    had_state_dir = state_dir.is_dir()
+    with lock_target(paths.target) as lock:
+        # A lock file left by a session that did not finish goes too, on --yes.
+        lock.keep = lock.leftover
+        files, notes = _plan_removal(paths)
+        for note in notes:
+            print(note)
+        if not remove:
+            for path in files + ([lock.path] if lock.leftover else []):
+                print(f"Would remove: {path}")
+            if files or lock.leftover:
+                print("Dry run: nothing was removed. Run again with --yes to delete these files.")
+                print(f"{state_dir} is removed too if that leaves it empty.")
+            else:
+                print(f"No saved session for {paths.target}; nothing to remove.")
+            return 0
+        lock.keep = False
+        status = _delete(files)
+        if status:
+            return status
+    if lock.leftover and not lock.path.exists():
+        print(f"Removed: {lock.path}")
+    elif not files:
+        print(f"No saved session for {paths.target}; nothing to remove.")
     try:
         state_dir.rmdir()  # only succeeds when nothing else is in it
     except OSError:
         pass
-    else:
+    if had_state_dir and files and not state_dir.exists():
         print(f"Removed empty directory: {state_dir}")
     return 0
 
@@ -310,26 +319,13 @@ def clean_session(target: Path, *, remove: bool, manager: Optional[StateManager]
         paths = session_paths(target, manager)
         if paths.state.parent.is_symlink():
             raise _Refused(f"the state directory {paths.state.parent} is a symlink")
-        _present(paths)  # nothing is opened, even to lock it, before this check
-        with claim_part_file(paths.part):
-            files, notes = _plan_removal(paths)
-            for note in notes:
-                print(note)
-            if not files:
-                print(f"No saved session for {paths.target}; nothing to remove.")
-                return 0
-            if remove:
-                return _delete(files, paths.state.parent)
-            for path in files:
-                print(f"Would remove: {path}")
-            print("Dry run: nothing was removed. Run again with --yes to delete these files.")
-            print(f"{paths.state.parent} is removed too if that leaves it empty.")
-            return 0
-    except PartFileInUse as err:
-        print(f"[ERROR] A download is running: it holds {err}. Nothing was removed.")
+        _present(paths)  # odd files are reported before anything is created to lock
+        return _clean_locked(paths, remove=remove)
+    except TargetBusyError:
+        print(f"[ERROR] A download is running on {target} (or another clean is). Nothing was removed.")
     except _Refused as err:
         print(f"[ERROR] {err}. Nothing was removed.")
-    except OSError as err:
+    except (ReliaDLError, OSError) as err:  # e.g. a state file that cannot be read
         print(f"[ERROR] {err}. Nothing was removed.")
     return 1
 

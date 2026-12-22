@@ -79,6 +79,7 @@ from reliadl.exceptions import (
     StorageError,
     StoragePermissionError,
     SubBlockCorruptedError,
+    TargetBusyError,
     TimeoutError,
 )
 from reliadl.download_engine import (
@@ -192,6 +193,7 @@ __all__ = [
     "DiskFullError",
     "PermissionError",
     "StoragePermissionError",
+    "TargetBusyError",
     "AllocationError",
     "StateError",
     "StateNotFoundError",

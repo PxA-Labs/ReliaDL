@@ -294,6 +294,22 @@ class TestClean(SessionTestBase):
         code, out = run_cli("clean", str(self.tmp), "--yes")
         self.assertEqual(code, 1, out)
 
+    @unittest.skipUnless(POSIX and getattr(os, "geteuid", lambda: 0)() != 0, "needs a file that cannot be read")
+    def test_a_state_or_backup_that_cannot_be_read_is_refused(self) -> None:
+        for name in ("state", "bak"):
+            for argv in ((), ("--yes",)):
+                with self.subTest(name, argv=argv):
+                    save_session(self.target)
+                    path = self.state if name == "state" else self.bak
+                    path.chmod(0)
+                    try:
+                        code, out = run_cli("clean", str(self.target), *argv)
+                    finally:
+                        path.chmod(0o600)
+                    self.assertEqual(code, 1, out)
+                    self.assertIn("Nothing was removed", out)
+                    self.assertTrue(self.part.exists() and self.state.exists() and self.bak.exists())
+
     def test_failed_deletion_stops_and_says_what_remains(self) -> None:
         save_session(self.target)
         real_unlink = Path.unlink
