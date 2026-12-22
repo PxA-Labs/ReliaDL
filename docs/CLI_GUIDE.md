@@ -76,9 +76,15 @@ reliadl download --url URL --output OUTPUT_PATH [OPTIONS]
 
 **How it works**: the server is probed with `HEAD` (or a one-byte range `GET` if `HEAD` is refused) for its size, `Accept-Ranges`, and `ETag`. The file is split into chunks, and a pool of workers fetches them concurrently with `Range` requests, retrying transient failures (timeouts, resets, 429, 5xx) with exponential backoff. Bytes are written straight into a pre-allocated `<output>.part` file and each chunk is SHA-256 hashed as it streams. After every chunk completes, the session is checkpointed to `.ReliaDL/<name>.state` next to the output. When all chunks are done the whole file is hashed and `<output>.part` is renamed to the output path.
 
-Servers that do not support byte ranges are rejected for now; single-stream fallback is tracked in #42.
+**Servers without byte ranges**: when the probe finds no range support or no file size, or the server advertises ranges but answers the first ones with the whole file, the download falls back to one plain `GET` from `--url`. A `[WARN]` line says so. In this mode:
 
-**Interrupting**: `Ctrl+C` (or `SIGTERM`) stops the transfer, saves the checkpoint, prints the `resume` command, and exits with status `130`.
+- The file is hashed as it arrives and checked against `--expected-hash`. A manifest is used only for its size and whole-file SHA-256; a corrupt block cannot be located or repaired.
+- Mirrors, adaptive sizing, `--workers` and `--chunk-size` do not apply. `--limit-rate` does.
+- Nothing can be resumed. Transient failures, including a transfer shorter than its `Content-Length`, are retried from byte zero up to `retry.max_attempts` times in all. A failed or interrupted download removes its `.part` file and writes no state file. An existing file at the output path is replaced only on success.
+- If the server sends no length (for example with chunked encoding) and there is no expected hash or manifest, a clean end of the stream is the only sign that the file is whole. The download succeeds with `[WARN] Completeness not confirmed`, and `DownloadResult.completeness_confirmed` is `False`. Free disk space cannot be checked in advance either.
+- A response with a `Content-Encoding` such as `gzip` is refused, because `identity` was requested and the saved bytes would not be the file's.
+
+**Interrupting**: `Ctrl+C` (or `SIGTERM`) stops the transfer, saves the checkpoint, prints the `resume` command, and exits with status `130`. A single-stream download has no checkpoint and starts over next time.
 
 **Example**:
 ```bash
@@ -120,7 +126,7 @@ reliadl resume --state-file STATE_FILE_PATH
 | `--state-file` | Yes | Absolute or relative path to `.state` checkpoint file |
 | `--workers`, `--chunk-size`, `--limit-rate`, `--config` | No | As for `download`; the chunk layout recorded in the state file is kept, so `--chunk-size` only matters to the part an adaptive session had not planned yet (a warning says when it does nothing) |
 
-Before continuing, the remote file is probed again: if its size or `ETag` has changed, the resume is refused. Every chunk the state file marks complete is re-hashed from `<output>.part`, and any that no longer match are downloaded again.
+Before continuing, the remote file is probed again: if its size or `ETag` has changed, the resume is refused. It is also refused, with the saved chunks kept, if the server no longer supports byte ranges; run `download` again to start over on a single connection. Every chunk the state file marks complete is re-hashed from `<output>.part`, and any that no longer match are downloaded again.
 
 `resume` takes no scheduling flags. It restores what the state file records: adaptive chunk sizing, mirror routing with its mirror URLs, and the manifest path (for localized repair; if that file cannot be loaded, a warning says so and whole-chunk hashes are still checked). A configuration file can add a policy or replace the mirror list, but cannot switch a recorded one off; adaptive sizing has nothing to do once the state file plans every byte, and a warning says so. State files written by earlier releases record none of this and resume with the configured settings. A state file that does record it cannot be read by earlier releases; default sessions are unaffected.
 
@@ -353,7 +359,7 @@ ReliaDL CLI returns standardized exit codes for automation scripts and CI/CD pip
 
 ### Range Header Warning (`Accept-Ranges: None`)
 - **Cause**: Target HTTP server does not support parallel range requests.
-- **Solution**: ReliaDL will fallback to single-stream download mode automatically.
+- **Solution**: None needed; `download` falls back to a single connection automatically. That download cannot be resumed (see section 3.1).
 
 ### State File Not Found (`State file not found`)
 - **Cause**: Resume command provided invalid state file path.

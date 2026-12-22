@@ -282,6 +282,12 @@ class DownloadResult:
     average_speed_bps: float
     """Average download speed in bytes per second."""
     
+    single_stream: bool
+    """True if the server could not serve byte ranges; the file counts as one chunk."""
+
+    completeness_confirmed: bool
+    """False if the server declared no length and there was no hash to check."""
+
     download_id: str
     """Unique identifier for this download session."""
 ```
@@ -330,9 +336,9 @@ class ProgressReport:
     timestamp: datetime
     
     # Byte progress
-    total_bytes: int
+    total_bytes: int | None              # None while the size is unknown
     downloaded_bytes: int
-    percentage: float                    # 0.0 – 100.0
+    percentage: float | None             # 0.0 – 100.0; None while the size is unknown
     
     # Chunk progress
     total_chunks: int

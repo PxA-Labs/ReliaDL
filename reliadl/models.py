@@ -413,6 +413,12 @@ class DownloadResult:
     elapsed_seconds: float = 0.0
     average_speed_bps: float = 0.0
     download_id: str = ""
+    # The server could not serve byte ranges, so the file came over one connection
+    # (and counts as a single chunk above).
+    single_stream: bool = False
+    # False when nothing but the end of the stream says that the file is whole: the
+    # server declared no length and there was no hash to check it against.
+    completeness_confirmed: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize DownloadResult to dictionary."""
@@ -446,13 +452,15 @@ class ProgressReport:
     Point-in-time progress telemetry snapshot for callbacks and monitoring.
 
     Emitted at intervals configured by progress_update_interval_seconds.
+    ``total_bytes`` and ``percentage`` are None while the server has not said how
+    large the file is; the final report of a finished download always has both.
     """
 
     download_id: str
     timestamp: datetime
-    total_bytes: int
+    total_bytes: Optional[int]
     downloaded_bytes: int
-    percentage: float
+    percentage: Optional[float]
     total_chunks: int
     chunks_complete: int
     chunks_in_progress: int

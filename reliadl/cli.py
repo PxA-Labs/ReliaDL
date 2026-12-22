@@ -893,9 +893,15 @@ def _print_policy(policy: SchedulingPolicy) -> None:
 def _print_progress(report: ProgressReport) -> None:
     """Render a single self-overwriting progress line on an interactive stderr."""
     eta = report.estimated_remaining_seconds
+    if report.total_bytes is None or report.percentage is None:
+        done = f"{format_size(report.downloaded_bytes)} (size unknown)"
+    else:
+        done = (
+            f"{report.percentage:6.2f}%  "
+            f"{format_size(report.downloaded_bytes)} / {format_size(report.total_bytes)}"
+        )
     line = (
-        f"\r{report.percentage:6.2f}%  "
-        f"{format_size(report.downloaded_bytes)} / {format_size(report.total_bytes)}  "
+        f"\r{done}  "
         f"{format_size(int(report.current_speed_bps))}/s  "
         f"chunks {report.chunks_complete}/{report.total_chunks}  "
         f"ETA {f'{eta:.0f}s' if eta is not None else '--'}   "
@@ -933,7 +939,11 @@ def _run_engine_session(
         print(f"\n[INFO] {err.message}")
         return 130
     except KeyboardInterrupt:
-        print("\n[INFO] Download interrupted; state saved for 'reliadl resume'.")
+        policy = engine.scheduling_policy
+        if policy is not None and policy.single_stream:
+            print("\n[INFO] Download interrupted; a single-stream download cannot be resumed.")
+        else:
+            print("\n[INFO] Download interrupted; state saved for 'reliadl resume'.")
         return 130
     except ReliaDLError as err:
         print(f"\n[ERROR] {err.message}")
@@ -946,8 +956,14 @@ def _run_engine_session(
     if result.file_hash:
         status = "verified" if result.is_verified else "computed"
         print(f"SHA-256 ({status}): {result.file_hash}")
+    if not result.completeness_confirmed:
+        print(
+            "[WARN] Completeness not confirmed: the server sent no length, so a transfer that was "
+            "cut short could look the same. Pass --expected-hash to check the file."
+        )
+    transfer = "Single stream" if result.single_stream else f"{result.total_chunks} chunks"
     print(
-        f"[INFO] {result.total_chunks} chunks in {result.elapsed_seconds:.2f}s "
+        f"[INFO] {transfer} in {result.elapsed_seconds:.2f}s "
         f"({format_size(int(result.average_speed_bps))}/s, {result.chunks_retried} retried)"
     )
     return 0
@@ -957,7 +973,7 @@ def run_download(args: argparse.Namespace) -> int:
     """Execute high-speed chunked parallel file download."""
     url = args.url
     output = Path(args.output)
-    print(f"[INFO] Initiating parallel download from: {url}")
+    print(f"[INFO] Initiating download from: {url}")
     print(f"[INFO] Target output path: {output}")
 
     try:
