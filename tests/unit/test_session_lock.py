@@ -464,6 +464,21 @@ class TestAcquisitionErrors(LockTestBase, unittest.IsolatedAsyncioTestCase):
         with self.failing_open(errno.EACCES), self.assertRaises(ReliaDLError):
             self.acquire()
 
+    @unittest.skipUnless(POSIX and os.geteuid() != 0, "needs enforced POSIX permissions")
+    def test_a_directory_that_cannot_be_looked_into_is_refused(self) -> None:
+        # Another user's .ReliaDL is 0700: whether their lock is in there is unknown.
+        directory = self.lock.parent
+        directory.mkdir()
+        self.lock.write_bytes(b"")
+        self.part.write_bytes(b"theirs")
+        server = self.ranged()
+        server.gate_from = None
+        directory.chmod(0)
+        self.addCleanup(directory.chmod, 0o700)
+        with self.assertRaisesRegex(ReliaDLError, "Could not lock"):
+            asyncio.run(DownloadEngine(_config()).download(server.url, self.output))
+        self.assertEqual(self.part.read_bytes(), b"theirs")
+
     def test_a_path_that_can_never_be_created_is_not_reported_as_in_use(self) -> None:
         self.lock.parent.write_bytes(b"a file where the directory goes")
         started = time.monotonic()
