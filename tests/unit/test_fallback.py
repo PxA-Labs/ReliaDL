@@ -72,6 +72,7 @@ class _PlainServer(ThreadingHTTPServer):
         self.pause_after: Optional[int] = None
         self.gate = threading.Event()
         self.on_head = lambda: None
+        self.on_pause = lambda: None
         self.plain_gets = 0
 
     @property
@@ -163,6 +164,7 @@ class _PlainHandler(BaseHTTPRequestHandler):
         for start in range(0, end, BLOCK):
             if pause and srv.pause_after is not None and start >= srv.pause_after:
                 self.wfile.flush()
+                srv.on_pause()
                 srv.gate.wait(timeout=10)
             block = body[start:min(start + BLOCK, end)]
             if srv.framing == "chunked":
@@ -426,15 +428,17 @@ class TestCancellation(_Base):
     def test_stop_during_the_transfer(self) -> None:
         self.server.pause_after = MB
         self.output.write_bytes(b"precious")
-        engine = self.engine()
 
-        def stop(report: ProgressReport) -> None:
-            if report.downloaded_bytes >= MB:
-                engine.request_shutdown()
+        async def run() -> None:
+            engine = self.engine()
+            loop = asyncio.get_running_loop()
+            # Not from a progress report: those are throttled, so on a coarse clock
+            # the last one before the pause may never be sent.
+            self.server.on_pause = lambda: loop.call_soon_threadsafe(engine.request_shutdown)
+            await engine.download(self.server.url, self.output)
 
-        engine._progress_callback = stop
         with self.assertRaises(DownloadCancelledError) as caught:
-            asyncio.run(asyncio.wait_for(engine.download(self.server.url, self.output), 5))
+            asyncio.run(asyncio.wait_for(run(), 5))
         self.assertIsNone(caught.exception.state_file)
         self.assertIn("cannot be resumed", caught.exception.message)
         self.assertEqual(self.output.read_bytes(), b"precious")

@@ -163,9 +163,9 @@ class TestGitleaksConfiguration(TemporaryDirectoryTest):
 
     def test_documented_aws_examples_are_allowed_but_other_keys_are_not(self):
         key_id = "AKIAIOSFODNN7EXAMPLE"
-        secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        published_example = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
         config = self.target / "aws.py"
-        config.write_text(f'aws_access_key_id = "{key_id}"\naws_secret_access_key = "{secret}"\n', encoding="utf-8")
+        config.write_text(f'aws_access_key_id = "{key_id}"\naws_secret_access_key = "{published_example}"\n', encoding="utf-8")
         self.assertEqual(self.scan("dir"), [])
 
         config.write_text(f'aws_access_key_id = "{"AKIA" + "Z7QK3MXW5RTB2NHD"}"\n', encoding="utf-8")

@@ -269,20 +269,22 @@ class TestSparseFileWriter(unittest.TestCase):
 
     def test_close_waits_without_positional_io(self) -> None:
         """The same on platforms without os.pwrite, such as Windows."""
-        with patch.object(os, "pwrite", create=True), patch.object(os, "pread", create=True):
-            del os.pwrite, os.pread
-            self._assert_close_waits_for("write", lambda w: w.write_at(0, b"x" * 10))
-            self._assert_close_waits_for("read", lambda w: w.read_at(0, 10))
-            # An operation that was queued behind the seek lock when close() came.
-            writer = SparseFileWriter(self.base_path / "queued.bin", total_size=100)
-            with concurrent.futures.ThreadPoolExecutor(2) as pool:
-                with writer._lock:
-                    queued = pool.submit(writer.write_at, 0, b"x" * 10)
-                    self.assertFalse(concurrent.futures.wait([queued], timeout=0.1).done)
-                    closing = pool.submit(writer.close)
-                    self.assertFalse(concurrent.futures.wait([closing], timeout=0.1).done)
-                self.assertEqual(queued.result(5), 10)
-                closing.result(5)
+        for name in ("pwrite", "pread"):
+            if hasattr(os, name):
+                self.addCleanup(setattr, os, name, getattr(os, name))
+                delattr(os, name)
+        self._assert_close_waits_for("write", lambda w: w.write_at(0, b"x" * 10))
+        self._assert_close_waits_for("read", lambda w: w.read_at(0, 10))
+        # An operation that was queued behind the seek lock when close() came.
+        writer = SparseFileWriter(self.base_path / "queued.bin", total_size=100)
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            with writer._lock:
+                queued = pool.submit(writer.write_at, 0, b"x" * 10)
+                self.assertFalse(concurrent.futures.wait([queued], timeout=0.1).done)
+                closing = pool.submit(writer.close)
+                self.assertFalse(concurrent.futures.wait([closing], timeout=0.1).done)
+            self.assertEqual(queued.result(5), 10)
+            closing.result(5)
 
     @unittest.skipUnless(hasattr(os, "pwrite"), "needs positional I/O")
     def test_writes_to_different_offsets_overlap_in_time(self) -> None:
