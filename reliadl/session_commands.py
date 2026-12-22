@@ -300,9 +300,9 @@ def _clean_locked(paths: SessionPaths, *, remove: bool) -> int:
     elif not files:
         print(f"No saved session for {paths.target}; nothing to remove.")
     try:
-        state_dir.rmdir()  # only succeeds when nothing else is in it
+        state_dir.rmdir()
     except OSError:
-        pass
+        pass  # other sessions are still in it, or it is already gone
     if had_state_dir and files and not state_dir.exists():
         print(f"Removed empty directory: {state_dir}")
     return 0

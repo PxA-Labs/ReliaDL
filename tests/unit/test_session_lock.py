@@ -524,6 +524,14 @@ class TestAcquisitionErrors(LockTestBase, unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(POSIX, "flock and symlinks")
 class TestLockFile(LockTestBase):
+    @unittest.skipIf(sys.platform == "win32", "POSIX permissions")
+    def test_lock_file_is_private(self) -> None:
+        from reliadl.session_lock import lock_target
+
+        self.addCleanup(os.umask, os.umask(0))
+        with lock_target(self.output):
+            self.assertEqual(self.lock.stat().st_mode & 0o777, 0o600)
+
     def busy_elsewhere(self) -> bool:
         code = (
             "import sys; from pathlib import Path; from reliadl.session_lock import lock_target\n"

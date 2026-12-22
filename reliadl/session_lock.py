@@ -100,7 +100,7 @@ def _open(path: Path) -> tuple[int, bool]:
         raise _not_regular(path)
     flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        return os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o644), False
+        return os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600), False
     except FileExistsError:
         pass
     try:
@@ -251,7 +251,7 @@ def _release(claim: _Claim) -> None:
         try:
             directory.rmdir()
         except OSError:
-            pass
+            pass  # not empty, or already gone
 
 
 @contextmanager

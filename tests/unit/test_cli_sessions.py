@@ -79,8 +79,15 @@ def save_session(
 
 
 def snapshot(root: Path) -> dict[str, bytes]:
+    def content(path: Path) -> bytes:
+        if path.is_symlink():
+            return os.readlink(path).encode()
+        if path.parent.name == ".ReliaDL" and path.suffix == ".lock":
+            return b""  # listed, but on Windows nobody may read it while it is held
+        return path.read_bytes()
+
     return {
-        str(p.relative_to(root)): (os.readlink(p).encode() if p.is_symlink() else p.read_bytes())
+        p.relative_to(root).as_posix(): content(p)
         for p in sorted(root.rglob("*"))
         if p.is_symlink() or p.is_file()
     }
