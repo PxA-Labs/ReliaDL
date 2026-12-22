@@ -7,6 +7,7 @@ results, and system configuration.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -271,6 +272,19 @@ class DownloadStatistics:
         return cls(**data)
 
 
+def _finite_number(text: str) -> float:
+    """
+    Parse a JSON number for a state file, refusing infinity and NaN.
+
+    ``1e999`` parses to infinity, which is accepted here and only fails later,
+    as an OverflowError, wherever a size is turned into an integer.
+    """
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"not a finite number: {text[:40]}")
+    return value
+
+
 @dataclass
 class DownloadState:
     """
@@ -396,7 +410,9 @@ class DownloadState:
     @classmethod
     def from_json(cls, json_str: str) -> DownloadState:
         """Construct DownloadState instance from JSON string."""
-        return cls.from_dict(json.loads(json_str))
+        return cls.from_dict(
+            json.loads(json_str, parse_float=_finite_number, parse_constant=_finite_number)
+        )
 
 
 @dataclass(frozen=True)

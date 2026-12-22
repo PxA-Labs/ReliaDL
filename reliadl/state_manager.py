@@ -80,6 +80,8 @@ class StateManager:
         self,
         state: DownloadState,
         state_path: Optional[Union[str, Path]] = None,
+        *,
+        rotate_backup: bool = True,
     ) -> Path:
         """
         Atomically persist DownloadState to disk using write-fsync-replace protocol.
@@ -88,7 +90,8 @@ class StateManager:
         1. Write state JSON to temporary file (.state.tmp.<pid>)
         2. Flush python buffer and execute os.fsync(fd) to commit physical disk blocks
         3. Enforce 0600 permissions
-        4. If existing state file exists, rotate to .state.bak
+        4. If the existing state file is readable, copy it to .state.bak
+           (skipped when ``rotate_backup`` is False)
         5. Atomically replace temp file into target .state path
         6. fsync parent directory to guarantee metadata persistence
         """
@@ -132,16 +135,9 @@ class StateManager:
                 # not hold when this fails, so it must not vanish silently.
                 logger.debug("state.chmod_failed", path=str(tmp_path), error=str(exc))
 
-            # 3. Create backup if primary state currently exists
-            if self.backup_enabled and path.is_file():
-                try:
-                    shutil.copy2(path, bak_path)
-                    try:
-                        os.chmod(bak_path, STATE_FILE_PERMISSIONS)
-                    except OSError:
-                        pass
-                except OSError:
-                    pass
+            # 3. Back up the state about to be replaced
+            if rotate_backup and self.backup_enabled and path.is_file():
+                self._rotate_backup(path, bak_path)
 
             # 4. Atomically replace temp file into target path
             try:
@@ -187,6 +183,32 @@ class StateManager:
                 except OSError:
                     pass
 
+    def _rotate_backup(self, path: Path, bak_path: Path) -> None:
+        """
+        Copy a readable primary over the backup, never losing the backup on the way.
+
+        A damaged primary (after a recovery that could not be written back, say)
+        may be all that stands next to the one good copy, so it is not copied.
+        The copy is made aside and renamed, because a copy that fails half way
+        into the backup itself would truncate it.
+        """
+        staged = path.parent / f"{bak_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        try:
+            self._load_file(path)
+            shutil.copy2(path, staged)
+            try:
+                os.chmod(staged, STATE_FILE_PERMISSIONS)
+            except OSError:
+                pass
+            os.replace(staged, bak_path)
+        except Exception as exc:  # the old backup stays; the save itself goes on
+            logger.warning("state.backup_not_rotated", backup_file=str(bak_path), error=str(exc))
+        finally:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def load(
         self,
         state_path: Union[str, Path],
@@ -218,40 +240,45 @@ class StateManager:
         try:
             return self._load_file(path)
         except StateCorruptedError as primary_err:
-            if auto_recover and bak_path.is_file():
-                try:
-                    state = self._load_file(bak_path)
-                    # Restore primary from backup
-                    self.save(state, state_path=path)
-                    logger.warning(
-                        "state.recovered_from_backup",
-                        state_file=str(path),
-                        backup_file=str(bak_path),
-                        primary_error=str(primary_err),
-                    )
-                    return state
-                except Exception as backup_err:
-                    # Previously `pass`, which discarded the only evidence that a
-                    # recovery was attempted. The primary error is still what the
-                    # caller gets -- it is the more useful one -- but a corrupt
-                    # backup is itself worth knowing about, because it means the
-                    # safety net is gone too.
-                    logger.error(
-                        "state.backup_recovery_failed",
-                        state_file=str(path),
-                        backup_file=str(bak_path),
-                        backup_error=str(backup_err),
-                        primary_error=str(primary_err),
-                    )
-            raise primary_err
+            if not (auto_recover and bak_path.is_file()):
+                raise
+            try:
+                state = self._load_file(bak_path)
+            except (StateCorruptedError, StorageError) as backup_err:
+                # The primary error is the more useful one for the caller, but a
+                # corrupt backup means the safety net is gone too.
+                logger.error(
+                    "state.backup_recovery_failed",
+                    state_file=str(path),
+                    backup_file=str(bak_path),
+                    backup_error=str(backup_err),
+                    primary_error=str(primary_err),
+                )
+                raise primary_err
+            self._restore_primary(state, path, primary_err)
+            return state
+
+    def _restore_primary(self, state: DownloadState, path: Path, primary_err: Exception) -> None:
+        """Write a recovered state back. It has been read, so failing here loses nothing."""
+        try:
+            # The backup is the good copy: what it would be replaced with is not.
+            self.save(state, state_path=path, rotate_backup=False)
+        except (StorageError, OSError) as err:
+            logger.warning(
+                "state.recovery_write_failed", state_file=str(path), error=str(err),
+                primary_error=str(primary_err),
+            )
+            return
+        logger.warning(
+            "state.recovered_from_backup", state_file=str(path), primary_error=str(primary_err)
+        )
 
     def load_readonly(self, state_path: Union[str, Path]) -> tuple[DownloadState, bool]:
         """
         Load a state file without writing anything, falling back to its backup.
 
-        ``load`` with ``auto_recover`` repairs the primary file and rotates the
-        damaged one over the backup, which a diagnostic, or a session that does
-        not yet hold the target, must not do.
+        ``load`` with ``auto_recover`` rewrites a damaged primary file, which a
+        diagnostic, or a session that does not yet hold the target, must not do.
 
         Returns:
             The state, and whether it came from the backup.
@@ -297,7 +324,8 @@ class StateManager:
 
         try:
             return DownloadState.from_json(content)
-        except (json.JSONDecodeError, ValueError, KeyError) as e:
+        # RecursionError: JSON nested too deeply for the parser.
+        except (json.JSONDecodeError, ValueError, KeyError, RecursionError) as e:
             raise StateCorruptedError(
                 f"State file corrupted or invalid JSON in {file_path}: {e}",
                 state_file=str(file_path),
