@@ -225,7 +225,12 @@ reliadl probe \
 
 ### 4.4 `inspect-state` — Checkpoint & Manifest Diagnostic
 
-Audits and parses `.state` binary checkpoint files or `.cgmanifest` catalogs without downloading or mutating data.
+Reads persisted `.state` checkpoint files (JSON) or `.cgmanifest` catalogs without downloading
+anything or modifying any file. Files ending in `.state` or `.state.bak` are always read as state;
+otherwise a `.cgmanifest` extension, or `manifest` in the file name, selects the manifest reader.
+
+If a state file is missing or corrupt and `<file>.bak` is readable, the report is built from the
+backup and says so. The damaged primary is left as it is.
 
 **Syntax**:
 ```bash
@@ -243,6 +248,22 @@ reliadl inspect-state --state-file FILE_PATH [--json]
 ```bash
 reliadl inspect-state --state-file "./downloads/.reliadl/model.bin.state" --json
 ```
+
+**State report fields** (`--json`):
+
+| Field | Meaning |
+|---|---|
+| `state_file`, `version`, `download_id` | Inspected path, state format version, session identifier |
+| `url`, `target_path`, `output_path`, `status` | Source, destination and lifecycle status |
+| `file_size`, `bytes_total` | Artifact size; total from persisted statistics, else `file_size` |
+| `bytes_downloaded` | Sum of the sizes of completed chunks |
+| `total_chunks`, `completed_chunks`, `pending_chunks`, `failed_chunks`, `abandoned_chunks` | Chunk counts |
+| `retry_count`, `failures` | Retries summed over chunks; `chunk_index` and `message` per chunk with an error |
+| `created_at`, `updated_at` | Timestamps |
+| `recovered_from_backup` | `true` if the report came from the `.bak` file |
+
+With `--json`, standard output carries only the report; errors and log records go to standard
+error. A missing, corrupt or incompatible file exits with status `1`.
 
 ---
 

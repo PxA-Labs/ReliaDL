@@ -26,7 +26,13 @@ from reliadl._version import __version__
 from reliadl.adapters.proxy_adapter import ProxyConfig, ProxyTunnel
 from reliadl.config import format_size, get_download_config, parse_size
 from reliadl.download_engine import DownloadEngine
-from reliadl.exceptions import DownloadCancelledError, ReliaDLError
+from reliadl.exceptions import (
+    DownloadCancelledError,
+    ReliaDLError,
+    StateCorruptedError,
+    StateNotFoundError,
+    StorageError,
+)
 from reliadl.hash_verifier import StreamingHashVerifier, compute_file_hash, constant_time_compare
 from reliadl.logger import configure_logger, get_logger
 from reliadl.manifest import (
@@ -45,7 +51,7 @@ from reliadl.manifest import (
     private_key_to_pem,
     public_key_to_pem,
 )
-from reliadl.models import DownloadConfig, DownloadResult, ProgressReport
+from reliadl.models import DownloadConfig, DownloadResult, DownloadState, ProgressReport
 from reliadl.state_manager import StateManager
 
 logger = get_logger("reliadl.cli")
@@ -222,95 +228,173 @@ def run_probe(args: argparse.Namespace) -> int:
 # 3. Inspect State Command Implementation
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _load_state_for_inspection(state_path: Path) -> tuple[DownloadState, bool]:
+    """
+    Load a state file without writing anything, falling back to its backup.
+
+    ``StateManager.load`` with ``auto_recover`` repairs the primary file and
+    rotates the damaged one over the backup. A diagnostic must leave the
+    evidence as it found it, so each file is read with recovery switched off.
+
+    Returns:
+        The state, and whether it came from the backup.
+    """
+    manager = StateManager()
+    try:
+        return manager.load(state_path, auto_recover=False), False
+    except (StateNotFoundError, StateCorruptedError) as primary_error:
+        resolved = state_path.resolve()
+        backup_path = resolved.with_name(f"{resolved.name}.bak")
+        if backup_path.is_file():
+            try:
+                return manager.load(backup_path, auto_recover=False), True
+            except StateCorruptedError:
+                pass
+        # The primary's error is the more useful of the two.
+        raise primary_error
+
+
+def _state_report(state_path: Path, state: DownloadState, recovered: bool) -> dict[str, Any]:
+    """
+    Build the JSON-serializable report for a state file.
+
+    ``DownloadState`` does not validate field types, so the conversions here
+    double as the check that a parseable file is actually usable.
+    """
+    file_size = int(state.file_size)
+    if file_size < 0:
+        raise ValueError(f"file_size is negative: {file_size}")
+    statistics = state.statistics
+    bytes_total = int(statistics.bytes_total) if statistics is not None else 0
+    completed = state.completed_chunks
+
+    return {
+        "state_file": str(state_path),
+        "version": state.version,
+        "download_id": state.download_id,
+        "url": state.url,
+        "target_path": state.target_path,
+        "output_path": state.output_path,
+        "status": state.status.value,
+        "file_size": file_size,
+        "bytes_total": bytes_total if bytes_total > 0 else file_size,
+        # Counted from chunk status, which is what a resume goes by.
+        "bytes_downloaded": sum(c.size for c in completed),
+        "total_chunks": state.total_chunks,
+        "completed_chunks": len(completed),
+        "pending_chunks": len(state.pending_chunks),
+        "failed_chunks": len(state.failed_chunks),
+        "abandoned_chunks": len(state.abandoned_chunks),
+        "retry_count": sum(int(c.retries) for c in state.chunks),
+        "failures": [
+            {"chunk_index": c.index, "message": c.error} for c in state.chunks if c.error
+        ],
+        "created_at": state.created_at.isoformat(sep=" "),
+        "updated_at": state.updated_at.isoformat(sep=" "),
+        "recovered_from_backup": recovered,
+    }
+
+
 def run_inspect_state(args: argparse.Namespace) -> int:
     """
     Inspect, audit, and diagnose .state checkpoint files or .cgmanifest catalogs
-    without initiating transfers.
+    without initiating transfers or modifying anything on disk.
     """
     target_path = Path(args.state_file)
-    if not target_path.exists():
-        print(f"[ERROR] Specified state file or manifest does not exist: {target_path}")
+    as_json = getattr(args, "json", False)
+    # With --json, stdout is reserved for the report itself.
+    error_stream = sys.stderr if as_json else sys.stdout
+
+    def fail(message: str) -> int:
+        print(f"[ERROR] {message}", file=error_stream)
         return 1
 
-    as_json = getattr(args, "json", False)
+    # The suffix decides first: a checkpoint for "my_manifest.bin" is a state file.
+    name = target_path.name.lower()
+    is_manifest = not name.endswith((".state", ".state.bak")) and (
+        target_path.suffix.lower() == ".cgmanifest" or "manifest" in name
+    )
+    backup_path = target_path.with_name(f"{target_path.name}.bak")
+    if not target_path.exists() and (is_manifest or not backup_path.is_file()):
+        return fail(f"Specified state file or manifest does not exist: {target_path}")
+
+    # What a damaged or foreign file raises while being parsed or summarised.
+    malformed = (AttributeError, KeyError, TypeError, ValueError)
 
     # Inspect Manifest (.cgmanifest / .json)
-    if target_path.suffix.lower() == ".cgmanifest" or "manifest" in target_path.name.lower():
+    if is_manifest:
         try:
             manifest = load_manifest(target_path)
-            if as_json:
-                print(manifest.to_json())
-                return 0
+        except (ReliaDLError, *malformed) as e:
+            return fail(f"Failed to parse manifest {target_path}: {e}")
 
-            print("======================================================================")
-            print(" RELIADL CHUNKGUARD MANIFEST DIAGNOSTIC AUDIT")
-            print("======================================================================")
-            print(f"File Path        : {target_path}")
-            print(f"Manifest Version : {manifest.manifest_version}")
-            print(f"Filename         : {manifest.artifact_metadata.filename}")
-            print(f"File Size        : {manifest.artifact_metadata.file_size_bytes:,} bytes ({format_size(manifest.artifact_metadata.file_size_bytes)})")
-            print(f"SHA-256 Digest   : {manifest.artifact_metadata.file_hash_sha256}")
-            if manifest.chunking_topology.merkle_tree_root:
-                print(f"Merkle Tree Root : {manifest.chunking_topology.merkle_tree_root}")
-            print(f"Total Chunks     : {len(manifest.chunks)}")
-            print(f"Mirrors          : {len(manifest.mirrors)}")
-            print(f"Signed           : {manifest.is_signed}")
-            print("======================================================================\n")
+        if as_json:
+            print(manifest.to_json())
             return 0
-        except Exception as e:
-            print(f"[WARN] Failed to parse as ChunkGuard manifest: {e}. Falling back to state inspect.")
+
+        print("======================================================================")
+        print(" RELIADL CHUNKGUARD MANIFEST DIAGNOSTIC AUDIT")
+        print("======================================================================")
+        print(f"File Path        : {target_path}")
+        print(f"Manifest Version : {manifest.manifest_version}")
+        print(f"Filename         : {manifest.artifact_metadata.filename}")
+        print(f"File Size        : {manifest.artifact_metadata.file_size_bytes:,} bytes ({format_size(manifest.artifact_metadata.file_size_bytes)})")
+        print(f"SHA-256 Digest   : {manifest.artifact_metadata.file_hash_sha256}")
+        if manifest.chunking_topology.merkle_tree_root:
+            print(f"Merkle Tree Root : {manifest.chunking_topology.merkle_tree_root}")
+        print(f"Total Chunks     : {len(manifest.chunks)}")
+        print(f"Mirrors          : {len(manifest.mirrors)}")
+        print(f"Signed           : {manifest.is_signed}")
+        print("======================================================================\n")
+        return 0
 
     # Inspect Download State (.state)
     try:
-        # StateManager has no snapshot(); it loads a DownloadState. The previous
-        # code called a method that does not exist, so this command failed every
-        # time it was run -- the broad except below reported it as a parse error.
-        state = StateManager().load(target_path)
-        completed = state.completed_chunks
+        state, recovered = _load_state_for_inspection(target_path)
+        data = _state_report(target_path, state, recovered)
+    except StateNotFoundError:
+        return fail(f"State file not found and no usable backup exists: {target_path}")
+    except StateCorruptedError as e:
+        return fail(f"State file is corrupted or incompatible: {e}")
+    except StorageError as e:
+        return fail(f"Unable to read state file: {e}")
+    except malformed as e:
+        return fail(f"State file is incompatible with this ReliaDL version: {target_path}: {e}")
 
-        data: dict[str, Any] = {
-            "target_path": state.target_path,
-            "file_size": state.file_size,
-            "status": state.status.value,
-            "total_chunks": state.total_chunks,
-            "completed_chunks": len(completed),
-            "pending_chunks": len(state.pending_chunks),
-            "failed_chunks": len(state.failed_chunks),
-            "bytes_downloaded": sum(c.size for c in completed),
-            "url": state.url,
-            # str() rather than the datetime itself: this dict is also emitted
-            # as JSON, and datetime is not serializable.
-            "created_at": str(state.created_at),
-            "updated_at": str(state.updated_at),
-        }
-
-        if as_json:
-            print(json.dumps(data, indent=2))
-            return 0
-
-        file_size = int(data["file_size"])
-        bytes_dl = int(data["bytes_downloaded"])
-        pct = (bytes_dl / file_size * 100.0) if file_size > 0 else 0.0
-
-        print("======================================================================")
-        print(" RELIADL STATE CHECKPOINT DIAGNOSTIC AUDIT")
-        print("======================================================================")
-        print(f"State Path       : {target_path}")
-        print(f"Target Artifact  : {data['target_path']}")
-        print(f"Status           : {data['status']}")
-        print(f"Artifact Size    : {file_size:,} bytes ({format_size(file_size)})")
-        print(f"Bytes Complete   : {bytes_dl:,} bytes ({pct:.1f}%)")
-        print(f"Total Chunks     : {data['total_chunks']}")
-        print(f"Completed Chunks : {data['completed_chunks']} / {data['total_chunks']}")
-        print(f"Pending Chunks   : {data['pending_chunks']}")
-        print(f"Failed Chunks    : {data['failed_chunks']}")
-        print(f"Source URL       : {data['url']}")
-        print(f"Last Updated     : {data['updated_at']}")
-        print("======================================================================\n")
+    if as_json:
+        print(json.dumps(data, indent=2))
         return 0
-    except Exception as e:
-        print(f"[ERROR] Failed to inspect state file: {e}")
-        return 1
+
+    file_size = data["file_size"]
+    bytes_dl = data["bytes_downloaded"]
+    bytes_total = data["bytes_total"]
+    pct = (bytes_dl / bytes_total * 100.0) if bytes_total > 0 else 0.0
+
+    print("======================================================================")
+    print(" RELIADL STATE CHECKPOINT DIAGNOSTIC AUDIT")
+    print("======================================================================")
+    print(f"State Path       : {target_path}")
+    if data["recovered_from_backup"]:
+        print("Recovery         : Primary state unusable; showing backup (nothing modified)")
+    print(f"Target Artifact  : {data['target_path']}")
+    print(f"Status           : {data['status']}")
+    print(f"Artifact Size    : {file_size:,} bytes ({format_size(file_size)})")
+    print(f"Bytes Complete   : {bytes_dl:,} / {bytes_total:,} bytes ({pct:.1f}%)")
+    print(f"Total Chunks     : {data['total_chunks']}")
+    print(f"Completed Chunks : {data['completed_chunks']} / {data['total_chunks']}")
+    print(f"Pending Chunks   : {data['pending_chunks']}")
+    print(f"Failed Chunks    : {data['failed_chunks']}")
+    print(f"Abandoned Chunks : {data['abandoned_chunks']}")
+    print(f"Retries          : {data['retry_count']}")
+    print(f"Source URL       : {data['url']}")
+    print(f"Created At       : {data['created_at']}")
+    print(f"Last Updated     : {data['updated_at']}")
+    if data["failures"]:
+        print("Failure Details  :")
+        for failure in data["failures"]:
+            print(f"  Chunk {failure['chunk_index']}: {failure['message']}")
+    print("======================================================================\n")
+    return 0
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1049,6 +1133,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.verbose:
         configure_logger(level="DEBUG")
+    elif getattr(args, "json", False):
+        # Unconfigured structlog prints to stdout, which would corrupt the JSON.
+        # Configuring it routes records to stderr.
+        configure_logger(level="WARNING")
 
     if not args.command:
         parser.print_help()
