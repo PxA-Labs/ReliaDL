@@ -339,6 +339,59 @@ class TestClean(SessionTestBase):
 
 
 @unittest.skipUnless(POSIX, "Windows refuses to delete an open file by itself")
+class TestDamagedState(SessionTestBase):
+    """Damage that the JSON parser or int() would turn into a traceback."""
+
+    def damaged(self) -> dict[str, str]:
+        valid = save_session(self.target, saves=1).read_text()
+        self.assertIn(f'"file_size": {4 * MB}', valid)
+        return {
+            "deeply nested": "[" * 100_000,
+            "infinite size": valid.replace(f'"file_size": {4 * MB}', '"file_size": 1e999'),
+            "infinite chunk end": valid.replace(f'"end_byte": {MB - 1}', '"end_byte": 1e999'),
+        }
+
+    def test_every_command_reports_a_corrupt_state(self) -> None:
+        state = StateManager().get_state_path(self.target)
+        commands = {
+            "inspect-state": ["inspect-state", "--state-file", str(state)],
+            "status": ["status", str(self.target)],
+            "status of the directory": ["status", str(self.tmp)],
+            "clean": ["clean", str(self.target)],
+            "clean --yes": ["clean", str(self.target), "--yes"],
+            "resume": ["resume", "--state-file", str(state)],
+        }
+        for damage, content in self.damaged().items():
+            state.write_text(content)
+            for name, argv in commands.items():
+                with self.subTest(damage=damage, command=name):
+                    code, out = run_cli(*argv)
+                    self.assertEqual(code, 1, out)
+                    self.assertRegex(out, "corrupt|unreadable")
+                    self.assertEqual(state.read_text(), content)
+
+
+class TestStateDirectoryIsAFile(SessionTestBase):
+    def test_every_command_says_what_is_wrong(self) -> None:
+        blocker = self.target.parent / ".ReliaDL"
+        blocker.write_text("not a directory")
+        state = blocker / f"{self.target.name}.state"
+        for argv in (
+            ["resume", "--state-file", str(state)],
+            ["inspect-state", "--state-file", str(state)],
+            ["status", str(self.target)],
+            ["status", str(self.target.parent)],
+            ["clean", str(self.target)],
+            ["clean", str(self.target), "--yes"],
+            ["download", "--url", "http://127.0.0.1:9/f", "--output", str(self.target)],
+        ):
+            with self.subTest(argv=argv[:1] + argv[2:]):
+                code, out = run_cli(*argv)
+                self.assertEqual(code, 1, out)
+                self.assertIn(".ReliaDL is not a directory; remove it", out)
+                self.assertEqual(blocker.read_text(), "not a directory")
+
+
 class TestCleanDuringADownload(DownloadEngineTestBase):
     """A real engine is mid-session; clean must not pull its files away."""
 

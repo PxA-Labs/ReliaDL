@@ -92,6 +92,13 @@ def _not_regular(path: Path) -> StorageError:
     return StorageError(f"{path} is not a regular file; remove it", path=str(path))
 
 
+def blocked_directory(directory: Path) -> Optional[StorageError]:
+    """The error if something that is not a directory has the state directory's name."""
+    if os.path.lexists(directory) and not directory.is_dir():  # or a dangling link
+        return StorageError(f"{directory} is not a directory; remove it", path=str(directory))
+    return None
+
+
 def _open(path: Path) -> tuple[int, bool]:
     """Open the lock file, and say whether it existed."""
     if os.path.islink(path):
@@ -217,8 +224,9 @@ class _Claim:
         path = self.lock.path
         if last is None:  # replaced every time: others are busy with this target
             raise _busy(self.target)
-        if os.path.lexists(path.parent) and not path.parent.is_dir():  # or a dangling link
-            raise StorageError(f"{path.parent} is not a directory; remove it", path=str(path.parent))
+        blocked = blocked_directory(path.parent)
+        if blocked:
+            raise blocked
         if last.errno in _UNWRITABLE and not os.path.lexists(path):
             _unlocked("session_lock.unavailable", path, last)
             return

@@ -201,6 +201,77 @@ class TestLive(unittest.TestCase):
                 display.update(report())
 
 
+class TestStalled(unittest.TestCase):
+    def setUp(self) -> None:
+        self.out, self.clock = Tty(), Clock()
+        self.display = LiveProgress(self.out, clock=self.clock, environ={"TERM": "xterm"}, width=80)
+        self.addCleanup(self.display.close)
+        self.seen = 0
+
+    def drawn(self) -> str:
+        """What has been written since the last call, without control sequences."""
+        text = self.out.getvalue()[self.seen:]
+        self.seen += len(text)
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+
+    def test_speed_and_eta_are_withdrawn_when_no_bytes_arrive(self) -> None:
+        self.display.update(report())
+        self.drawn()
+        self.clock.now += 1
+        self.display.tick()
+        self.assertNotIn("stalled", self.drawn())  # an ordinary gap between reports
+
+        self.clock.now += 5
+        self.display.update(report())  # a report with no new bytes is no sign of life
+        self.display.tick()
+        text = self.drawn()
+        for part in ("stalled", "0 B/s", "ETA --", "25.0%"):
+            self.assertIn(part, text)
+        self.assertNotIn("2.00 MB/s", text)
+        self.assertNotIn("ETA 3s", text)
+
+        self.clock.now += 1
+        self.display.update(report(downloaded=2 * MB))
+        text = self.drawn()
+        self.assertIn("2.00 MB/s", text)
+        self.assertNotIn("stalled", text)
+
+    def test_a_tick_before_any_report_starts_nothing(self) -> None:
+        self.display.tick()
+        self.assertEqual(self.out.getvalue(), "")
+
+    def test_a_finished_file_is_not_stalled(self) -> None:
+        self.display.update(report(downloaded=4 * MB))
+        self.clock.now += 60
+        self.display.tick()
+        self.assertNotIn("stalled", self.drawn())
+
+
+class TestRelease(unittest.TestCase):
+    def test_one_failing_step_does_not_leave_streams_redirected(self) -> None:
+        class Failing(Tty):
+            broken = False
+
+            def write(self, text: str) -> int:
+                if self.broken:
+                    raise OSError("gone")
+                return super().write(text)
+
+        screen, stderr, stdout = Failing(), Tty(), Tty()
+        handler = logging.StreamHandler(stderr)
+        root = logging.getLogger()
+        root.addHandler(handler)
+        self.addCleanup(root.removeHandler, handler)
+        with mock.patch("sys.stderr", stderr), mock.patch("sys.stdout", stdout):
+            with LiveProgress(screen, environ={"TERM": "xterm"}) as display:
+                display.update(report())
+                sys.stderr.write("no newline yet")  # held back until the flush
+                screen.broken = True
+            self.assertIs(sys.stderr, stderr)
+            self.assertIs(sys.stdout, stdout)
+            self.assertIs(handler.stream, stderr)
+
+
 class TestChunkMatrix(unittest.TestCase):
     def test_one_cell_per_chunk_when_they_fit(self) -> None:
         rows, per_cell = chunk_matrix("#>.x", width=40, max_rows=4)
@@ -310,6 +381,11 @@ class TestRealTerminal(unittest.TestCase):
         self.assertEqual(code, 130, text)
         self.assertIn("resume", text)
         self.assert_cursor_restored(text)
+
+    def test_a_stalled_transfer_is_shown_as_stalled(self) -> None:
+        self.server.gate_from = MB  # nothing arrives after the first chunk
+        code, text = self.run_in_pty({"TERM": "xterm-256color"}, interrupt_on=b"stalled")
+        self.assertEqual(code, 130, text)
 
     def test_piped_output_is_free_of_control_characters(self) -> None:
         environment = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "FORCE_COLOR")}

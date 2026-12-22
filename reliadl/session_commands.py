@@ -22,7 +22,7 @@ from reliadl.download_engine import PART_SUFFIX
 from reliadl.exceptions import ReliaDLError, StateCorruptedError, StateNotFoundError, TargetBusyError
 from reliadl.logger import redact_credentials
 from reliadl.models import DownloadState
-from reliadl.session_lock import lock_target
+from reliadl.session_lock import blocked_directory, lock_target
 from reliadl.state_manager import StateManager
 
 # What a damaged or foreign file raises while being parsed or summarised.
@@ -111,6 +111,10 @@ def _summary(state_path: Path) -> dict[str, Any]:
 
 def _status_of_target(target: Path, manager: StateManager) -> int:
     paths = session_paths(target, manager)
+    blocked = blocked_directory(paths.state.parent)
+    if blocked:
+        print(f"[ERROR] {blocked.message}")
+        return 1
     if not paths.state.is_file() and not paths.backup.is_file():
         print(f"No saved session for {paths.target}")
         if paths.part.is_file():
@@ -140,6 +144,10 @@ def _status_of_target(target: Path, manager: StateManager) -> int:
 
 def _status_of_directory(directory: Path, manager: StateManager) -> int:
     state_dir = directory.resolve() / manager.default_state_dir
+    blocked = blocked_directory(state_dir)
+    if blocked:
+        print(f"[ERROR] {blocked.message}")
+        return 1
     names: set[str] = set()
     for pattern in ("*.state", "*.state.bak"):
         names.update(path.name.removesuffix(".bak") for path in state_dir.glob(pattern))
@@ -319,6 +327,9 @@ def clean_session(target: Path, *, remove: bool, manager: Optional[StateManager]
         paths = session_paths(target, manager)
         if paths.state.parent.is_symlink():
             raise _Refused(f"the state directory {paths.state.parent} is a symlink")
+        blocked = blocked_directory(paths.state.parent)
+        if blocked:
+            raise _Refused(blocked.message)
         _present(paths)  # odd files are reported before anything is created to lock
         return _clean_locked(paths, remove=remove)
     except TargetBusyError:
