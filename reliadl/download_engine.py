@@ -39,6 +39,7 @@ from reliadl.exceptions import (
     PreconditionFailedError,
     RangeNotSupportedError,
     ReliaDLError,
+    StorageError,
     SubBlockCorruptedError,
 )
 from reliadl.hash_verifier import (
@@ -47,7 +48,7 @@ from reliadl.hash_verifier import (
     constant_time_compare,
     normalize_hash,
 )
-from reliadl.http_errors import http_error, parse_int, transport_error
+from reliadl.http_errors import encoding_refusal, http_error, parse_int, transport_error
 from reliadl.logger import get_logger
 from reliadl.models import (
     ChunkState,
@@ -256,6 +257,9 @@ class DownloadEngine:
         self._checkpoint_lock = asyncio.Lock()
         self._chunks_since_checkpoint = 0
         self._last_checkpoint_at = 0.0
+        # Indexes of the chunks an fsync has confirmed, and whether one has failed.
+        self._durable: set[int] = set()
+        self._sync_failed = False
         # Built per transfer in _run, because it is sized from the file.
         self._scheduler: Optional[TransferScheduler] = None
         # chunk index -> mirrors that already failed this chunk, this session only
@@ -437,6 +441,9 @@ class DownloadEngine:
                         computed_hash=fetch.digests[algorithm],
                     )
             fetch.publish(output)
+        except DownloadCancelledError:
+            fetch.discard()
+            raise DownloadCancelledError(self._stream_interrupted(fetch, output)) from None
         except BaseException:
             fetch.discard()
             raise
@@ -472,6 +479,23 @@ class DownloadEngine:
             completeness_confirmed=confirmed,
         )
 
+    def _stream_interrupted(self, fetch: SingleStreamFetch, output: Path) -> str:
+        """What an interrupted single stream left behind, which depends on how far it got."""
+        start_over = (
+            "The server does not support byte ranges, so it cannot be resumed and a new "
+            "download starts from the beginning"
+        )
+        part = output.with_name(output.name + PART_SUFFIX)
+        if fetch.wrote_part:
+            fate = "could not be removed" if part.exists() else "was removed"
+            return f"Download interrupted: the partial file {fate}. {start_over}"
+        if part.exists() or self._state_manager.exists(self._state_manager.get_state_path(output)):
+            return (
+                "Download interrupted before anything was written: the files of an "
+                f"earlier session were kept. {start_over}"
+            )
+        return f"Download interrupted: nothing was written. {start_over}"
+
     async def _until_shutdown(self, transfer: Coroutine[Any, Any, None]) -> None:
         """Await a single-stream transfer, aborting it if a shutdown is requested first."""
         task = asyncio.create_task(transfer)
@@ -479,11 +503,7 @@ class DownloadEngine:
         try:
             await asyncio.wait({task, stop}, return_when=asyncio.FIRST_COMPLETED)
             if self._shutdown.is_set() and not task.done():
-                raise DownloadCancelledError(
-                    "Download interrupted. The server does not support byte ranges, so it "
-                    "cannot be resumed: the partial file was removed and a new download "
-                    "starts from the beginning"
-                )
+                raise DownloadCancelledError("Download interrupted")
             await task
         finally:
             stop.cancel()
@@ -562,8 +582,8 @@ class DownloadEngine:
         """
         Discover size, range support, and validators for ``url``.
 
-        HEAD is tried first. Servers that reject HEAD or do not advertise
-        ``Accept-Ranges`` get a one-byte range GET, whose 206 and
+        HEAD is tried first. Servers that reject HEAD, do not advertise
+        ``Accept-Ranges`` or report a length of zero get a one-byte range GET, whose 206 and
         ``Content-Range`` total settle both questions at once. Any other answer
         means ranges are unusable, which includes the 416 an empty file gets.
         """
@@ -574,7 +594,9 @@ class DownloadEngine:
 
         if head.is_success:
             size = parse_int(head.headers.get("content-length"))
-            if size is not None and head.headers.get("accept-ranges", "").lower() == "bytes":
+            # A zero is not taken from HEAD alone: some servers and proxies send
+            # it for any file, and nothing later would notice the empty result.
+            if size is not None and size > 0 and head.headers.get("accept-ranges", "").lower() == "bytes":
                 return RemoteFileInfo(
                     url=str(head.url),
                     size=size,
@@ -777,6 +799,9 @@ class DownloadEngine:
         self._completed_bytes = sum(c.size for c in state.completed_chunks)
         self._resumed_bytes = self._completed_bytes
         self._state = state
+        # What an earlier session recorded was synced before it was recorded.
+        self._durable = {c.index for c in state.completed_chunks}
+        self._sync_failed = False
 
         queue: asyncio.Queue[ChunkState] = asyncio.Queue()
         for chunk in state.chunks:
@@ -1054,6 +1079,9 @@ class DownloadEngine:
                     )
                 if response.status_code != 206:
                     raise http_error(response, target_url)
+                refusal = encoding_refusal(response, target_url)
+                if refusal:
+                    raise refusal
 
                 parsed = _parse_content_range(response.headers.get("content-range"))
                 if parsed is None or parsed[:2] != (range_start, chunk.end_byte):
@@ -1362,16 +1390,26 @@ class DownloadEngine:
             self._last_checkpoint_at = time.monotonic()
             # Never abandoned: a save that outlived the session could bring back a
             # state file that was removed, or overwrite that of the next session.
-            await settle_in_thread(self._checkpoint_sync, state, state_path, writer)
+            # Taken before the fsync: a chunk finishing during it may not be covered.
+            covered = {c.index for c in state.completed_chunks}
+            await settle_in_thread(self._checkpoint_sync, state, state_path, writer, covered)
 
     def _checkpoint_sync(
         self,
         state: DownloadState,
         state_path: Path,
         writer: SparseFileWriter,
+        covered: set[int],
     ) -> None:
         """Blocking half of a checkpoint; always called through a worker thread."""
-        writer.sync()
+        if self._sync_failed:
+            return  # the session is failing; see _wind_down for what it may claim
+        try:
+            writer.sync()
+        except StorageError:
+            self._sync_failed = True
+            raise
+        self._durable = covered
         self._state_manager.save(state, state_path)
 
     async def _wind_down(
@@ -1387,6 +1425,10 @@ class DownloadEngine:
 
         Writes that the cancelled workers left running in threads are waited for
         by ``writer.close()``; those not yet started fail on the closed writer.
+
+        A failed fsync is logged, not raised, so that whatever ended the session
+        is what gets reported; the state then claims only what an earlier fsync
+        confirmed.
         """
         for worker in workers:
             worker.cancel()
@@ -1395,7 +1437,17 @@ class DownloadEngine:
             if chunk.status in (ChunkStatus.IN_PROGRESS, ChunkStatus.DOWNLOADING, ChunkStatus.FAILED):
                 chunk.status = ChunkStatus.PENDING
         state.status = status
-        await asyncio.to_thread(self._sync_and_close, writer)
+        try:
+            await asyncio.to_thread(self._sync_and_close, writer)
+        except StorageError as err:
+            self._sync_failed = True
+            logger.error("download.sync_failed", path=str(writer.target_path), error=str(err))
+        # An fsync that succeeds after one that failed proves nothing: the error
+        # is reported once and the unwritten pages may already have been dropped.
+        if self._sync_failed:
+            for chunk in state.chunks:
+                if chunk.status.is_successful and chunk.index not in self._durable:
+                    self._reset_chunk(chunk)
         await asyncio.to_thread(self._state_manager.save, state, state_path)
         logger.info("download.checkpoint", state_file=str(state_path), status=status.value)
 

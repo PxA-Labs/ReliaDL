@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Awaitable, Callable, TypeVar
 
+from reliadl.logger import get_logger
+
 T = TypeVar("T")
+
+logger = get_logger("reliadl.settle")
 
 
 async def settle(work: Awaitable[T]) -> T:
@@ -25,8 +29,10 @@ async def settle(work: Awaitable[T]) -> T:
         except asyncio.CancelledError:
             cancelled = True
     if cancelled:
-        if not task.cancelled():
-            task.exception()  # mark as seen; the cancellation takes precedence
+        error = None if task.cancelled() else task.exception()
+        if error is not None:
+            # The cancellation takes precedence, so this is the only trace of it.
+            logger.warning("settle.failure_dropped", error=str(error), error_type=type(error).__name__)
         raise asyncio.CancelledError
     return task.result()
 
