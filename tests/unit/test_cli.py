@@ -184,9 +184,10 @@ class TestCLISubcommands(unittest.TestCase):
     def test_top_command(self) -> None:
         """Test run_top telemetry dashboard command."""
         parser = build_parser()
-        args = parser.parse_args(["top", "--metrics-port", "9090", "--once"])
+        # Port 1 is privileged and unused, so nothing answers: offline is a failure.
+        args = parser.parse_args(["top", "--metrics-port", "1", "--once"])
         ret = run_top(args)
-        self.assertEqual(ret, 0)
+        self.assertEqual(ret, 1)
 
     def test_hash_tree_command(self) -> None:
         """Test run_hash_tree segment Merkle root audit command."""

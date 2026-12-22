@@ -4,3 +4,4 @@ structlog>=26.1.0
 jsonschema>=4.26.0
 cryptography>=50.0.1
 httpx>=0.28.1
+rich>=15.0.0

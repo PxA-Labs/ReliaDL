@@ -226,11 +226,12 @@ class TestJsonStdout(InspectStateTestCase):
         script = (
             "import sys\n"
             "from reliadl import cli\n"
-            "real = cli.StateManager.load\n"
+            "from reliadl.state_manager import StateManager\n"
+            "real = StateManager.load\n"
             "def load(self, *args, **kwargs):\n"
             "    cli.get_logger('reliadl.test').warning('library.noise')\n"
             "    return real(self, *args, **kwargs)\n"
-            "cli.StateManager.load = load\n"
+            "StateManager.load = load\n"
             "sys.exit(cli.main(['inspect-state', '--state-file', sys.argv[1], '--json']))\n"
         )
         result = subprocess.run(

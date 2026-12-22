@@ -471,6 +471,9 @@ class ProgressReport:
     elapsed_seconds: float
     estimated_remaining_seconds: Optional[float] = None
     active_workers: int = 0
+    # One character per planned chunk in file order: "#" complete, ">" being
+    # fetched or verified, "." waiting, "x" failed.
+    chunk_map: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize ProgressReport to dictionary."""

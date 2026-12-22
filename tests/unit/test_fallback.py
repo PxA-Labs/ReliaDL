@@ -41,6 +41,7 @@ from reliadl.exceptions import (
     StorageError,
 )
 from reliadl.models import DownloadConfig, DownloadResult, ProgressReport
+from reliadl.progress_display import PlainProgress
 from reliadl.scheduling import MirrorSelection
 from reliadl.state_manager import StateManager
 from tests.unit.test_download_engine import _RangeServer
@@ -805,9 +806,10 @@ class TestCommandLine(_Base):
         self.server.framing = "chunked"
         self.fetch()
         err = io.StringIO()
-        with mock.patch("sys.stderr", err):
+        clock = iter(range(0, 10_000, 10))  # every report is due
+        with PlainProgress(err, clock=lambda: float(next(clock))) as display:
             for report in self.reports:
-                cli._print_progress(report)
+                display.update(report)
         self.assertIn("size unknown", err.getvalue())
         self.assertIn("100.00%", err.getvalue())
 

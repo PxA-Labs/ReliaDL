@@ -84,6 +84,8 @@ reliadl download --url URL --output OUTPUT_PATH [OPTIONS]
 - If the server sends no length (for example with chunked encoding) and there is no expected hash or manifest, a clean end of the stream is the only sign that the file is whole. The download succeeds with `[WARN] Completeness not confirmed`, and `DownloadResult.completeness_confirmed` is `False`. Free disk space cannot be checked in advance either.
 - A response with a `Content-Encoding` such as `gzip` is refused, because `identity` was requested and the saved bytes would not be the file's.
 
+**Progress**: progress is written to standard error; results and log records keep going to standard output. On a terminal it is a live display (bar, speed, ETA, elapsed time, active workers, and a matrix of chunk states: done, active, waiting, failed or retrying). With many chunks, one cell stands for several, and the matrix never exceeds four rows. It covers the chunks planned so far, which with `--adaptive-chunks` is not yet the whole file. Log lines that would land on the terminal are printed above the display. When standard error is not a terminal, or `TERM` is `dumb` or `unknown`, a plain `progress:` line is written instead: at the start, about every 5 seconds while data arrives, and at the end. `NO_COLOR` removes the colours. When the server has not declared a size, only the bytes received, speed and elapsed time are shown.
+
 **Interrupting**: `Ctrl+C` (or `SIGTERM`) stops the transfer, saves the checkpoint, prints the `resume` command, and exits with status `130`. A single-stream download has no checkpoint and starts over next time.
 
 **Example**:
@@ -159,6 +161,47 @@ reliadl verify \
   --file "./downloads/models_v2.tar.gz" \
   --expected-hash "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 ```
+
+---
+
+### 3.4 `status` — Summarise Saved Sessions
+
+A short, read-only summary of the saved session of one download, or of every session saved for files in a directory. Use `inspect-state` (4.4) for the full report on a particular state file.
+
+**Syntax**:
+```bash
+reliadl status [PATH]
+```
+
+`PATH` is the output file of a download, or a directory (default: the current one). For a file it shows the status as last saved, the progress, when it was saved, the source URL (credentials redacted) and the `resume` command. For a directory it prints one line per session found in its `.ReliaDL` folder. A status of `DOWNLOADING` means the session was last saved while downloading; it does not say that a process is still running. If the state file is damaged, its backup is used and the output says so. No file is modified.
+
+Exit status is `1` when the named file has no saved session, or a session cannot be read.
+
+---
+
+### 3.5 `clean` — Remove an Abandoned Session
+
+Deletes what a download that will not be resumed left behind.
+
+**Syntax**:
+```bash
+reliadl clean OUTPUT_PATH [--yes]
+```
+
+Without `--yes` nothing is deleted: the files that would be removed are listed. With `--yes`, only these are removed:
+
+- `<output>.part`
+- `.ReliaDL/<name>.state` and `.ReliaDL/<name>.state.bak`, next to the output
+- the `.ReliaDL` folder, only if that leaves it empty
+
+The finished output file is never removed. The names come from `OUTPUT_PATH`; the state file is read only to confirm that the session belongs to it. `clean` removes nothing and exits `1` when:
+
+- a `.part` file exists but no state file ties it to the output (for example, one left by a killed single-stream download). Delete it yourself if you know what it is
+- the state is unreadable, or records another output or another partial file
+- the output, the state folder or one of the files is a symlink, or one of the files is not a regular file
+- a download is running on it. On Linux and macOS a running session holds an advisory lock on the `.part` file; on Windows an open file cannot be deleted. A download run by an older ReliaDL release holds no lock, and some network filesystems have none, so do not clean a target you know is still downloading
+
+If a deletion fails, `clean` stops, says what was removed and what remains, and exits `1`; the state file is deleted last, so running it again can finish. Temporary files left by a crash during a save (`<name>.state.tmp.*`) are not removed.
 
 ---
 
@@ -292,7 +335,7 @@ error. A missing, corrupt or incompatible file exits with status `1`.
 
 ### 4.5 `top` — Real-Time Telemetry Dashboard
 
-Displays a live terminal monitoring interface querying local Prometheus telemetry exporters.
+Prints the metrics served by a local Prometheus exporter, every 2 seconds until interrupted. If the server does not answer, or answers with an error, it says so and prints no figures.
 
 **Syntax**:
 ```bash
@@ -304,7 +347,7 @@ reliadl top [--metrics-port PORT] [--once]
 | Parameter | Default | Description |
 |---|---|---|
 | `--metrics-port` | `9090` | Target Prometheus metrics HTTP port |
-| `--once` | `false` | Output single metrics snapshot and exit |
+| `--once` | `false` | Output single metrics snapshot and exit; exit status `1` if there was none |
 
 **Example**:
 ```bash
