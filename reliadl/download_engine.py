@@ -73,7 +73,7 @@ from reliadl.scheduling import (
     resolve_policy,
     single_stream_policy,
 )
-from reliadl.session_lock import lock_target
+from reliadl.session_lock import lock_target_async
 from reliadl.settle import settle, settle_in_thread
 from reliadl.single_stream import SingleStreamFetch
 from reliadl.sparse_writer import SparseFileWriter
@@ -293,7 +293,7 @@ class DownloadEngine:
             TargetBusyError: another session is working on ``output_path``.
         """
         output = Path(output_path).resolve()
-        with lock_target(output):
+        async with lock_target_async(output):
             return await self._download(url, output, expected_hash)
 
     async def _download(self, url: str, output: Path, expected_hash: Optional[str]) -> DownloadResult:
@@ -501,7 +501,7 @@ class DownloadEngine:
         path = Path(state_path).resolve()
         # Read without repairing anything until the target is this session's.
         target = Path(self._state_manager.load_readonly(path)[0].target_path)
-        with lock_target(target):
+        async with lock_target_async(target):
             return await self._resume(path)
 
     async def _resume(self, path: Path) -> DownloadResult:

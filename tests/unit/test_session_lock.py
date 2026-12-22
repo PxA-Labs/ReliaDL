@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import os
 import signal
 import subprocess
@@ -25,7 +26,7 @@ from unittest import mock
 from structlog.testing import capture_logs
 
 from reliadl.download_engine import DownloadEngine
-from reliadl.exceptions import ClientError, ReliaDLError
+from reliadl.exceptions import ClientError, ReliaDLError, TargetBusyError
 from tests.unit.test_cli_sessions import run_cli, snapshot
 from tests.unit.test_download_engine import _config, _RangeServer
 from tests.unit.test_fallback import _PlainServer
@@ -314,6 +315,211 @@ class TestOneProcess(LockTestBase, unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(list(self.tmp.iterdir()), [])
         server.gate.set()
+
+
+# Takes and releases the lock as fast as it can. A marker created with O_EXCL
+# shows whether two holders of one target were ever inside at the same time.
+_CONTENDER = r"""
+import json, os, sys, time
+from pathlib import Path
+import structlog
+
+unlocked = []
+
+def watch(logger, method, event):
+    if event["event"].startswith("session_lock.un"):
+        unlocked.append(event)
+    raise structlog.DropEvent
+
+structlog.configure(processors=[watch])
+from reliadl.exceptions import TargetBusyError
+from reliadl.session_lock import lock_target
+
+target, marker, ready, go = map(Path, sys.argv[1:5])
+ready.write_bytes(b"")
+while not go.exists():
+    time.sleep(0.001)
+held = overlaps = 0
+errors = []
+end = time.monotonic() + float(sys.argv[5])
+while time.monotonic() < end:
+    try:
+        with lock_target(target):
+            try:
+                os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            except FileExistsError:
+                overlaps += 1
+                continue
+            held += 1
+            os.unlink(marker)
+    except TargetBusyError:
+        pass
+    except Exception as err:
+        errors.append(repr(err))
+print(json.dumps({"held": held, "overlaps": overlaps, "unlocked": len(unlocked), "errors": errors[:3]}))
+"""
+
+
+class TestContention(LockTestBase):
+    def test_no_session_ever_runs_unlocked_or_beside_another(self) -> None:
+        # Every release removes .ReliaDL, under the feet of whoever is acquiring:
+        # for the same target, and for a neighbour in the same directory.
+        outputs = tempfile.TemporaryDirectory()
+        markers = tempfile.TemporaryDirectory()
+        self.addCleanup(outputs.cleanup)
+        self.addCleanup(markers.cleanup)
+        out, aside = Path(outputs.name), Path(markers.name)
+        go = aside / "go"
+        workers = []
+        for index, name in enumerate(["a", "a", "a", "a", "b", "b"]):
+            workers.append(subprocess.Popen(
+                [sys.executable, "-c", _CONTENDER, str(out / name), str(aside / f"inside-{name}"),
+                 str(aside / f"ready-{index}"), str(go), "2.0"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env={**os.environ, "PYTHONPATH": str(ROOT)},
+            ))
+        try:
+            wait_for(lambda: len(list(aside.glob("ready-*"))) == len(workers))
+            go.write_bytes(b"")
+            results = []
+            for worker in workers:
+                stdout, stderr = worker.communicate(timeout=30)
+                self.assertEqual(worker.returncode, 0, stderr)
+                results.append(json.loads(stdout))
+        finally:
+            for worker in workers:
+                if worker.poll() is None:
+                    worker.kill()
+                    worker.communicate()
+        self.assertEqual(sum(r["unlocked"] for r in results), 0, results)
+        self.assertEqual(sum(r["overlaps"] for r in results), 0, results)
+        self.assertEqual([e for r in results for e in r["errors"]], [])
+        self.assertTrue(all(r["held"] for r in results), results)
+        self.assertEqual(list(out.iterdir()), [])
+
+
+class TestAcquisitionErrors(LockTestBase, unittest.IsolatedAsyncioTestCase):
+    """What the filesystem can answer while a lock is being taken."""
+
+    def failing_open(self, code: int, times: Optional[int] = None):  # type: ignore[no-untyped-def]
+        """os.open of the lock file fails with ``code``, ``times`` times or for ever."""
+        real = os.open
+        failures: list[int] = []
+
+        def open_(path: object, flags: int, *args: int) -> int:
+            if str(path) == str(self.lock) and (times is None or len(failures) < times):
+                failures.append(code)
+                raise OSError(code, os.strerror(code), str(path))
+            return real(path, flags, *args)  # type: ignore[arg-type]
+
+        return mock.patch.object(os, "open", open_)
+
+    def acquire(self) -> tuple[bool, list[str]]:
+        """Take the lock; say whether it was really held, and what was warned."""
+        from reliadl.session_lock import lock_target
+
+        with capture_logs() as logs:
+            with lock_target(self.output):
+                held = self.lock.is_file()
+        return held, [entry["event"] for entry in logs if entry["log_level"] == "warning"]
+
+    def test_errors_of_the_removal_race_are_retried(self) -> None:
+        # EINVAL: macOS, in a directory being removed. EACCES: Windows, on a file
+        # whose deletion is pending.
+        for code in (errno.ENOENT, errno.EEXIST, errno.EINVAL, errno.EACCES):
+            with self.subTest(errno.errorcode[code]):
+                with self.failing_open(code, times=3):
+                    self.assertEqual(self.acquire(), (True, []))
+
+    def test_mkdir_losing_the_race_is_retried(self) -> None:
+        real = Path.mkdir
+        failures: list[int] = []
+
+        def mkdir(path: Path, *args: object, **kwargs: object) -> None:
+            if path == self.lock.parent and not failures:
+                failures.append(1)
+                raise FileExistsError(errno.EEXIST, "vanished between the checks", str(path))
+            real(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch.object(Path, "mkdir", mkdir):
+            self.assertEqual(self.acquire(), (True, []))
+
+    def test_an_unwritable_directory_runs_unlocked_and_says_so(self) -> None:
+        for code in (errno.EACCES, errno.EROFS):
+            with self.subTest(errno.errorcode[code]):
+                with self.failing_open(code):
+                    self.assertEqual(self.acquire(), (False, ["session_lock.unavailable"]))
+
+    def test_any_other_persistent_error_is_raised_not_ignored(self) -> None:
+        for code in (errno.EINVAL, errno.EEXIST, errno.ENOENT, errno.EIO):
+            with self.subTest(errno.errorcode[code]):
+                with self.failing_open(code), self.assertRaises(ReliaDLError) as raised:
+                    self.acquire()
+                self.assertNotIsInstance(raised.exception, TargetBusyError)
+                self.assertIn(os.strerror(code), str(raised.exception))
+
+    def test_an_existing_lock_file_that_cannot_be_opened_is_not_ignored(self) -> None:
+        self.lock.parent.mkdir()
+        self.lock.write_bytes(b"")
+        with self.failing_open(errno.EACCES), self.assertRaises(ReliaDLError):
+            self.acquire()
+
+    def test_a_path_that_can_never_be_created_is_not_reported_as_in_use(self) -> None:
+        self.lock.parent.write_bytes(b"a file where the directory goes")
+        started = time.monotonic()
+        with self.assertRaises(ReliaDLError) as raised:
+            self.acquire()
+        self.assertNotIsInstance(raised.exception, TargetBusyError)
+        self.assertIn("not a directory", str(raised.exception))
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_a_directory_at_the_lock_path_is_refused(self) -> None:
+        self.lock.mkdir(parents=True)
+        with self.assertRaisesRegex(ReliaDLError, "not a regular file"):
+            self.acquire()
+
+    @unittest.skipUnless(POSIX, "patches fcntl")
+    def test_lock_call_errors(self) -> None:
+        import fcntl
+
+        real = fcntl.flock
+        for code, persistent, expected in (
+            (errno.ENOLCK, False, (True, [])),
+            (errno.ENOLCK, True, (True, ["session_lock.unsupported"])),
+            (errno.ENOTSUP, True, (True, ["session_lock.unsupported"])),
+        ):
+            calls: list[int] = []
+
+            def flock(
+                fd: int, operation: int, code: int = code, persistent: bool = persistent, calls: list[int] = calls
+            ) -> None:
+                calls.append(fd)
+                if persistent or len(calls) == 1:
+                    raise OSError(code, os.strerror(code))
+                real(fd, operation)
+
+            with self.subTest(errno.errorcode[code], persistent=persistent):
+                with mock.patch.object(fcntl, "flock", flock):
+                    self.assertEqual(self.acquire(), expected)
+
+    async def test_waiting_does_not_block_the_event_loop(self) -> None:
+        server = self.ranged()
+        server.gate_from = None
+        ticks: list[int] = []
+
+        async def tick() -> None:
+            while True:
+                ticks.append(1)
+                await asyncio.sleep(0)
+
+        ticker = asyncio.create_task(tick())
+        engine = DownloadEngine(_config())
+        with self.failing_open(errno.EINVAL):
+            with self.assertRaises(ReliaDLError):
+                await engine.download(server.url, self.output)
+        ticker.cancel()
+        self.assertGreater(len(ticks), 10)
+        self.assertEqual(list(self.tmp.iterdir()), [])
 
 
 @unittest.skipUnless(POSIX, "flock and symlinks")
