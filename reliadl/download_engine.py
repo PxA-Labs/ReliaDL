@@ -72,6 +72,7 @@ from reliadl.scheduling import (
     resolve_policy,
     single_stream_policy,
 )
+from reliadl.settle import settle, settle_in_thread
 from reliadl.single_stream import SingleStreamFetch
 from reliadl.sparse_writer import SparseFileWriter
 from reliadl.state_manager import StateManager
@@ -464,7 +465,7 @@ class DownloadEngine:
             stop.cancel()
             # Nothing may still be writing when the caller removes the file.
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            await settle(asyncio.gather(task, return_exceptions=True))
 
     async def resume(self, state_path: Union[str, Path]) -> DownloadResult:
         """Continue the session recorded in ``state_path``."""
@@ -499,7 +500,13 @@ class DownloadEngine:
                 for chunk in state.chunks:
                     self._reset_chunk(chunk)
             writer = SparseFileWriter(part_path, state.file_size, check_disk_space=False)
-            await asyncio.to_thread(self._revalidate_chunks, state, writer)
+            try:
+                await asyncio.to_thread(self._revalidate_chunks, state, writer)
+            except BaseException:
+                # Re-hashing can take minutes, so a cancelled resume does not wait
+                # for it: closing the writer makes its next read fail instead.
+                await settle_in_thread(writer.close)
+                raise
             state.status = DownloadStatus.DOWNLOADING
             _drop_conflicting_chunks(state)
             policy = self._resume_policy(state)
@@ -771,8 +778,9 @@ class DownloadEngine:
                 running = {w for w in workers if not w.done()}
                 failed = next((w for w in workers if w.done() and not w.cancelled() and w.exception()), None)
                 if failed is not None:
-                    await self._stop_workers(workers)
-                    self._checkpoint_interrupted(state, state_path, writer, status=DownloadStatus.FAILED)
+                    await settle(
+                        self._wind_down(workers, state, state_path, writer, DownloadStatus.FAILED)
+                    )
                     raise failed.exception()  # type: ignore[misc]
                 # Once every byte is in, let the workers finish on their own.
                 if self._shutdown.is_set() and not _is_complete(state):
@@ -780,15 +788,14 @@ class DownloadEngine:
             # Also reached when the last worker saw the shutdown and returned
             # before this loop did.
             if self._shutdown.is_set() and not _is_complete(state):
-                await self._stop_workers(workers)
-                self._checkpoint_interrupted(state, state_path, writer)
+                await settle(self._wind_down(workers, state, state_path, writer))
                 raise DownloadCancelledError(
                     f"Download interrupted; resume with: reliadl resume --state-file {state_path}",
                     state_file=str(state_path),
                 )
         except asyncio.CancelledError:
-            await self._stop_workers(workers)
-            self._checkpoint_interrupted(state, state_path, writer)
+            if not writer.is_closed:  # else cancelled while already winding down
+                await settle(self._wind_down(workers, state, state_path, writer))
             raise
         finally:
             shutdown_waiter.cancel()
@@ -1166,8 +1173,7 @@ class DownloadEngine:
         state_path: Path,
         writer: SparseFileWriter,
     ) -> DownloadResult:
-        await asyncio.to_thread(writer.sync)
-        writer.close()
+        await settle_in_thread(self._sync_and_close, writer)
         # The last line of defence, whatever produced the plan: without an
         # expected hash nothing below would notice a missing range.
         if not _is_complete(state):
@@ -1251,11 +1257,6 @@ class DownloadEngine:
             headers={"User-Agent": cfg.user_agent, "Accept-Encoding": "identity"},
         )
 
-    async def _stop_workers(self, workers: list[asyncio.Task[None]]) -> None:
-        for worker in workers:
-            worker.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
-
     def _refill_queue(self, queue: "asyncio.Queue[ChunkState]", state: DownloadState) -> bool:
         """
         Plan the next batch of chunks and enqueue them.
@@ -1322,7 +1323,9 @@ class DownloadEngine:
                 return
             self._chunks_since_checkpoint = 0
             self._last_checkpoint_at = time.monotonic()
-            await asyncio.to_thread(self._checkpoint_sync, state, state_path, writer)
+            # Never abandoned: a save that outlived the session could bring back a
+            # state file that was removed, or overwrite that of the next session.
+            await settle_in_thread(self._checkpoint_sync, state, state_path, writer)
 
     def _checkpoint_sync(
         self,
@@ -1334,21 +1337,37 @@ class DownloadEngine:
         writer.sync()
         self._state_manager.save(state, state_path)
 
-    def _checkpoint_interrupted(
+    async def _wind_down(
         self,
+        workers: list[asyncio.Task[None]],
         state: DownloadState,
         state_path: Path,
         writer: SparseFileWriter,
         status: DownloadStatus = DownloadStatus.CANCELLED,
     ) -> None:
+        """
+        Stop the workers, then close the file and save the state for a resume.
+
+        Writes that the cancelled workers left running in threads are waited for
+        by ``writer.close()``; those not yet started fail on the closed writer.
+        """
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
         for chunk in state.chunks:
             if chunk.status in (ChunkStatus.IN_PROGRESS, ChunkStatus.DOWNLOADING, ChunkStatus.FAILED):
                 chunk.status = ChunkStatus.PENDING
         state.status = status
-        writer.sync()
-        writer.close()
-        self._state_manager.save(state, state_path)
+        await asyncio.to_thread(self._sync_and_close, writer)
+        await asyncio.to_thread(self._state_manager.save, state, state_path)
         logger.info("download.checkpoint", state_file=str(state_path), status=status.value)
+
+    @staticmethod
+    def _sync_and_close(writer: SparseFileWriter) -> None:
+        try:
+            writer.sync()  # unlike close(), reports a failure
+        finally:
+            writer.close()
 
     def _revalidate_chunks(self, state: DownloadState, writer: SparseFileWriter) -> None:
         """Re-hash chunks the state file calls complete; only matching ones are kept."""

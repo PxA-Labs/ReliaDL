@@ -8,9 +8,11 @@ from __future__ import annotations
 import concurrent.futures
 import errno
 import hashlib
+import os
 import random
 import shutil
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -216,6 +218,85 @@ class TestSparseFileWriter(unittest.TestCase):
 
         with self.assertRaises(StorageError):
             _ = writer.current_size
+
+    def _assert_close_waits_for(self, call: str, operation) -> None:  # type: ignore[no-untyped-def]
+        """close() must not return while ``operation`` is inside ``os.<call>``."""
+        writer = SparseFileWriter(self.base_path / f"{call}.bin", total_size=100)
+        real = getattr(os, call)
+        lock = threading.Lock()
+        entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+        def held(*args):  # type: ignore[no-untyped-def]
+            with lock:
+                first = not entered.is_set()
+                entered.set()
+            if first:
+                release.wait(10)
+            return real(*args)
+
+        def close() -> None:
+            writer.close()
+            closed.set()
+
+        with patch.object(os, call, held), concurrent.futures.ThreadPoolExecutor(3) as pool:
+            try:
+                pending = pool.submit(operation, writer)
+                self.assertTrue(entered.wait(5))
+                closing = pool.submit(close)
+                self.assertFalse(closed.wait(0.2), f"close() returned during os.{call}")
+                # Meanwhile nothing new gets in, and a second close waits as well.
+                with self.assertRaises(StorageError):
+                    writer.write_at(50, b"late")
+                again = pool.submit(writer.close)
+                self.assertFalse(concurrent.futures.wait([again], timeout=0.05).done)
+            finally:
+                release.set()
+            pending.result(5)
+            closing.result(5)
+            again.result(5)
+        self.assertTrue(writer.is_closed)
+
+    @unittest.skipUnless(hasattr(os, "pwrite"), "needs positional I/O")
+    def test_close_waits_for_calls_in_progress(self) -> None:
+        operations = {
+            "pwrite": lambda w: w.write_at(0, b"x" * 10),
+            "pread": lambda w: w.read_at(0, 10),
+            "fsync": lambda w: w.sync(),
+        }
+        for call, operation in operations.items():
+            with self.subTest(call):
+                self._assert_close_waits_for(call, operation)
+
+    def test_close_waits_without_positional_io(self) -> None:
+        """The same on platforms without os.pwrite, such as Windows."""
+        with patch.object(os, "pwrite", create=True), patch.object(os, "pread", create=True):
+            del os.pwrite, os.pread
+            self._assert_close_waits_for("write", lambda w: w.write_at(0, b"x" * 10))
+            self._assert_close_waits_for("read", lambda w: w.read_at(0, 10))
+            # An operation that was queued behind the seek lock when close() came.
+            writer = SparseFileWriter(self.base_path / "queued.bin", total_size=100)
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                with writer._lock:
+                    queued = pool.submit(writer.write_at, 0, b"x" * 10)
+                    self.assertFalse(concurrent.futures.wait([queued], timeout=0.1).done)
+                    closing = pool.submit(writer.close)
+                    self.assertFalse(concurrent.futures.wait([closing], timeout=0.1).done)
+                self.assertEqual(queued.result(5), 10)
+                closing.result(5)
+
+    @unittest.skipUnless(hasattr(os, "pwrite"), "needs positional I/O")
+    def test_writes_to_different_offsets_overlap_in_time(self) -> None:
+        meeting = threading.Barrier(2, timeout=5)
+        real = os.pwrite
+
+        def met(*args):  # type: ignore[no-untyped-def]
+            meeting.wait()  # breaks unless both writes are in here at once
+            return real(*args)
+
+        with SparseFileWriter(self.base_path / "parallel.bin", total_size=20) as writer:
+            with patch.object(os, "pwrite", met), concurrent.futures.ThreadPoolExecutor(2) as pool:
+                writes = [pool.submit(writer.write_at, offset, b"y" * 10) for offset in (0, 10)]
+                self.assertEqual([w.result(10) for w in writes], [10, 10])
 
     def test_verify_hash_mismatch_raises_file_hash_mismatch_error(self) -> None:
         """Test that verify_hash raises FileHashMismatchError on mismatch."""

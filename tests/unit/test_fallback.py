@@ -18,15 +18,15 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 from unittest import mock
 
 import structlog
 
-from reliadl import cli
+from reliadl import cli, single_stream
 from reliadl.download_engine import PART_SUFFIX, DownloadEngine
 from reliadl.exceptions import (
     ClientError,
@@ -43,6 +43,7 @@ from reliadl.exceptions import (
 from reliadl.models import DownloadConfig, DownloadResult, ProgressReport
 from reliadl.scheduling import MirrorSelection
 from reliadl.state_manager import StateManager
+from tests.unit.test_download_engine import _RangeServer
 
 MB = 1024 * 1024
 BLOCK = 64 * 1024
@@ -516,6 +517,160 @@ class TestAdvertisedRangesIgnored(_Base):
                 self.fetch(mirrors=[mirror], adaptive_mirror_routing=True)
         self.assertEqual(caught.exception.url, mirror)
         self.assertTrue(self.state_path.exists())
+
+
+class _HeldCall:
+    """
+    Stops the first matching call inside its thread until the test lets it go.
+
+    ``os.pwrite`` and friends take the descriptor number as an argument, so a call
+    held here has already committed to that number, whatever is closed meanwhile.
+    """
+
+    def __init__(self, real, *, patience: float = 10) -> None:  # type: ignore[no-untyped-def]
+        self._real = real
+        self._patience = patience
+        self._lock = threading.Lock()
+        self._event_loop_thread = threading.current_thread()
+        self._taken = False
+        self.first_argument: object = None
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.finished = threading.Event()
+
+    def __call__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        with self._lock:
+            hold = not self._taken and threading.current_thread() is not self._event_loop_thread
+            self._taken = self._taken or hold
+        if not hold:
+            return self._real(*args, **kwargs)
+        self.first_argument = args[0]
+        self.entered.set()
+        self.release.wait(self._patience)
+        try:
+            return self._real(*args, **kwargs)
+        finally:
+            self.finished.set()
+
+
+@unittest.skipUnless(hasattr(os, "pwrite"), "holds os.pwrite and os.pread")
+class TestNoThreadOutlivesTheSession(_Base):
+    """Cancelling a task does not stop the thread it is waiting for."""
+
+    def test_ranged_write_in_flight_does_not_reach_the_fallback_file(self) -> None:
+        # Chunk 0 arrives as a 206 and its write is held; the other chunks get a
+        # 200, which starts the fallback. The 206 carries different bytes so that
+        # a write that lands in the wrong file shows.
+        self.server.advertise_ranges = True
+        wrong = bytes(b ^ 0xFF for b in self.payload)
+        held = _HeldCall(os.pwrite, patience=1)
+        original = _PlainHandler.do_GET
+
+        def serve(handler: _PlainHandler) -> None:
+            requested = handler.headers.get("Range")
+            if requested and requested.startswith("bytes=0-"):
+                handler.send_response(206)
+                handler.send_header("Content-Range", f"bytes 0-{MB - 1}/{self.payload_size}")
+                handler.send_header("Content-Length", str(MB))
+                handler.end_headers()
+                handler.wfile.write(wrong[:MB])
+                return
+            if requested:
+                held.entered.wait(10)
+            original(handler)
+
+        real_write = single_stream._write
+        ranged_write_was_over: list[bool] = []
+
+        def write(part, data: bytes) -> None:  # type: ignore[no-untyped-def]
+            real_write(part, data)
+            if ranged_write_was_over:
+                return
+            ranged_write_was_over.append(held.finished.is_set())
+            if not held.finished.is_set():
+                # The number was closed under the held write. Whether this file
+                # gets it is luck, so make sure of it, then let the write go on.
+                if part.fileno() != held.first_argument:
+                    os.dup2(part.fileno(), held.first_argument)  # type: ignore[arg-type]
+                held.release.set()
+                held.finished.wait(10)
+
+        with (
+            mock.patch.object(_PlainHandler, "do_GET", serve),
+            mock.patch("os.pwrite", held),
+            mock.patch("reliadl.single_stream._write", write),
+        ):
+            result = self.fetch(expected_hash=self.digest)
+        self.assertTrue(held.entered.is_set(), "no ranged data was in flight")
+        self.assertTrue(result.is_verified)
+        self.assertTrue(self.output.read_bytes() == self.payload, "the ranged write corrupted the file")
+        self.assertEqual(ranged_write_was_over, [True])
+        self.assert_saved(result)
+
+    async def _cancel_while_held(self, held: _HeldCall, task: asyncio.Task) -> None:  # type: ignore[type-arg]
+        """Cancel repeatedly: the task may end only once the held call has."""
+        await asyncio.to_thread(held.entered.wait, 10)
+        self.assertTrue(held.entered.is_set())
+        for _ in range(3):
+            task.cancel()
+            started = time.monotonic()
+            await asyncio.wait({task}, timeout=0.1)
+            self.assertLess(time.monotonic() - started, 2, "the event loop was blocked")
+            self.assertFalse(task.done(), "the session ended with its thread still at work")
+        held.release.set()
+        started = time.monotonic()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertTrue(held.finished.is_set())
+
+    async def _cancel_and_resume(self, url: str, name: str, real) -> None:  # type: ignore[no-untyped-def]
+        held = _HeldCall(real)
+        # A plain function, so that it still binds as a method.
+        with mock.patch(name, lambda *args, **kwargs: held(*args, **kwargs)):
+            engine = self.engine(checkpoint_interval_chunks=1)
+            await self._cancel_while_held(held, asyncio.create_task(engine.download(url, self.output)))
+        self.assertTrue(self.state_path.exists())
+        await self.engine().resume(self.state_path)
+
+    def test_cancelled_download_waits_for_its_writes_and_checkpoints(self) -> None:
+        for name, real in (
+            ("os.pwrite", os.pwrite),
+            ("reliadl.state_manager.StateManager.save", StateManager.save),
+        ):
+            with self.subTest(name), _range_server(self.payload) as server:
+                asyncio.run(self._cancel_and_resume(server.url, name, real))
+                self.assertEqual(self.output.read_bytes(), self.payload)
+                self.assert_nothing_left()
+                self.output.unlink()
+
+    def test_cancelled_resume_waits_for_its_revalidation_read(self) -> None:
+        with _range_server(self.payload) as server:
+
+            async def run() -> None:
+                engine = self.engine(max_parallel_workers=1)
+                engine._progress_callback = lambda r: r.chunks_complete and engine.request_shutdown()
+                with self.assertRaises(DownloadCancelledError):
+                    await engine.download(server.url, self.output)
+                held = _HeldCall(os.pread)
+                with mock.patch("os.pread", held):
+                    task = asyncio.create_task(self.engine().resume(self.state_path))
+                    await self._cancel_while_held(held, task)
+                await self.engine().resume(self.state_path)
+
+            asyncio.run(run())
+        self.assertEqual(self.output.read_bytes(), self.payload)
+
+
+@contextmanager
+def _range_server(payload: bytes) -> Iterator[_RangeServer]:
+    server = _RangeServer(payload)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 class TestResume(_Base):

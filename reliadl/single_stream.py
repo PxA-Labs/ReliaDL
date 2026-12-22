@@ -34,6 +34,7 @@ from reliadl.hash_verifier import StreamingHashVerifier
 from reliadl.http_errors import http_error, parse_int, transport_error
 from reliadl.logger import get_logger
 from reliadl.models import DownloadConfig
+from reliadl.settle import settle_in_thread
 
 logger = get_logger("reliadl.single_stream")
 
@@ -228,7 +229,7 @@ class SingleStreamFetch:
 
     async def _store(self, func: Callable[..., Any], *args: Any) -> None:
         try:
-            await _in_thread(func, *args)
+            await settle_in_thread(func, *args)
         except OSError as err:
             raise _storage_error(err, self._part_path) from err
 
@@ -237,21 +238,6 @@ def _write(part: IO[bytes], data: bytes) -> None:
     view = memoryview(data)
     while view:
         view = view[part.write(view):]
-
-
-async def _in_thread(func: Callable[..., Any], *args: Any) -> None:
-    """
-    Run blocking file I/O off the event loop, and never abandon it.
-
-    Cancelling ``to_thread`` leaves its thread running. The caller then closes the
-    file, and the late write could land in whichever file reuses the descriptor.
-    """
-    work = asyncio.ensure_future(asyncio.to_thread(func, *args))
-    try:
-        await asyncio.shield(work)
-    except asyncio.CancelledError:
-        await asyncio.gather(work, return_exceptions=True)
-        raise
 
 
 def _storage_error(err: OSError, path: Path) -> StorageError:
