@@ -18,7 +18,7 @@ import os
 import random
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional, Sequence, Union
@@ -62,7 +62,13 @@ from reliadl.manifest import (
     SubBlockStreamValidator,
     load_manifest,
 )
-from reliadl.scheduling import DEFAULT_PLAN_BATCH, MirrorSelection, TransferScheduler
+from reliadl.scheduling import (
+    DEFAULT_PLAN_BATCH,
+    MirrorSelection,
+    SchedulingPolicy,
+    TransferScheduler,
+    resolve_policy,
+)
 from reliadl.sparse_writer import SparseFileWriter
 from reliadl.state_manager import StateManager
 
@@ -94,9 +100,33 @@ class RemoteFileInfo:
         return self.last_modified
 
 
-def _planned_end(state: DownloadState) -> int:
-    """First byte after the last chunk the state file already covers."""
-    return max((c.end_byte + 1 for c in state.chunks), default=0)
+def _add_missing_chunks(state: DownloadState, chunk_size: int, *, fill_tail: bool) -> int:
+    """
+    Cover every byte of the file that the state file has no chunk for.
+
+    Lazy (adaptive) planning leaves the tail unplanned, and a session that is
+    finalized without it would contain zeros. Returns the first byte still
+    uncovered: the file size when ``fill_tail`` is set, otherwise where the
+    adaptive planner has to continue from.
+    """
+    size = max(1, chunk_size)
+    next_index = max((c.index for c in state.chunks), default=-1) + 1
+    missing: list[tuple[int, int]] = []
+    covered = 0
+    for chunk in sorted(state.chunks, key=lambda c: c.start_byte):
+        if chunk.start_byte > covered:
+            missing.append((covered, chunk.start_byte))
+        covered = max(covered, chunk.end_byte + 1)
+    if fill_tail and covered < state.file_size:
+        missing.append((covered, state.file_size))
+        covered = state.file_size
+    for gap_start, gap_end in missing:
+        for start in range(gap_start, gap_end, size):
+            state.chunks.append(
+                ChunkState(index=next_index, start_byte=start, end_byte=min(start + size, gap_end) - 1)
+            )
+            next_index += 1
+    return covered
 
 
 def plan_chunks(file_size: int, chunk_size: int) -> list[ChunkState]:
@@ -185,6 +215,7 @@ class DownloadEngine:
         state_manager: Optional[StateManager] = None,
         progress_callback: Optional[ProgressCallback] = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
+        policy_callback: Optional[Callable[[SchedulingPolicy], None]] = None,
     ) -> None:
         self._config = config if config is not None else DownloadConfig()
         self._state_manager = state_manager if state_manager is not None else StateManager(
@@ -192,6 +223,9 @@ class DownloadEngine:
         )
         self._progress_callback = progress_callback
         self._transport = transport
+        self._policy_callback = policy_callback
+        # What the current (or last) session actually does; None before the first.
+        self.scheduling_policy: Optional[SchedulingPolicy] = None
         self._shutdown = asyncio.Event()
         self._limiter: Optional[TokenBucketRateLimiter] = None
         if self._config.max_bandwidth_bytes_per_sec > 0:
@@ -267,19 +301,30 @@ class DownloadEngine:
                 status=DownloadStatus.DOWNLOADING,
                 chunks=[],
             )
+            manifest_path = self._config.manifest_path
+            self._sub_blocks = {}
+            manifest_chunks = self._load_manifest_chunks(info.size, manifest_path)
+            policy = resolve_policy(
+                origin_url=url,
+                adaptive_chunks=self._config.adaptive_chunk_sizing,
+                adaptive_mirrors=self._config.adaptive_mirror_routing,
+                mirrors=self._config.mirrors,
+                manifest=manifest_chunks is not None,
+                sub_block_repair=bool(self._sub_blocks),
+            )
+            self.scheduling_policy = policy
+            state.scheduling = self._recorded_scheduling(policy, manifest_path)
             # The scheduler owns the chunk partition from here on. With both
             # policies off it returns the same fixed partition plan_chunks()
             # produced, so the default path is unchanged.
-            self._scheduler = self._build_scheduler(url, info.size)
-            manifest_chunks = self._load_manifest_chunks(info.size)
+            self._scheduler = self._build_scheduler(url, info.size, policy)
             if manifest_chunks is not None:
                 # A manifest fixes the partition and supplies the digests, so it
                 # overrides both the fixed size and the adaptive planner: the
                 # boundaries must match the ones the hashes were computed over.
-                # The planner must also be switched off, or it would keep issuing
+                # The policy above keeps the planner off, or it would keep issuing
                 # further chunks on top of the manifest's partition as the queue
                 # drained and the file would be fetched twice over.
-                self._scheduler.disable_planning()
                 state.chunks = manifest_chunks
                 state.chunk_size = manifest_chunks[0].size if manifest_chunks else state.chunk_size
             else:
@@ -324,12 +369,17 @@ class DownloadEngine:
             writer = SparseFileWriter(part_path, state.file_size, check_disk_space=False)
             await asyncio.to_thread(self._revalidate_chunks, state, writer)
             state.status = DownloadStatus.DOWNLOADING
+            policy = self._resume_policy(state)
             # A resumed session keeps the boundaries already recorded in the
             # state file; adaptive sizing only applies to the part of the file
-            # that was never planned, so the planner is advanced past what the
+            # that was never planned, so the planner starts past what the
             # earlier session covered.
-            self._scheduler = self._build_scheduler(
-                state.url, state.file_size, planned_through=_planned_end(state)
+            planned_through = _add_missing_chunks(
+                state, state.chunk_size, fill_tail=not policy.adaptive_chunks
+            )
+            self._scheduler = self._build_scheduler(state.url, state.file_size, policy)
+            self._scheduler.advance_to(
+                planned_through, max((c.index for c in state.chunks), default=-1) + 1
             )
             return await self._run(client, info, state, path, writer)
 
@@ -385,11 +435,66 @@ class DownloadEngine:
 
     # ── Session orchestration ──────────────────────────────────────────────
 
-    def _load_manifest_chunks(self, file_size: int) -> Optional[list[ChunkState]]:
+    def _resume_policy(self, state: DownloadState) -> SchedulingPolicy:
         """
-        Load the configured manifest and adopt its partition and digests.
+        Combine what the session recorded with what is configured now.
 
-        Returns None when no manifest is configured. A manifest is what makes
+        ``resume`` takes no scheduling flags, so a configuration can add a policy
+        or replace the mirror list but the recorded ones are never dropped.
+        """
+        recorded = state.scheduling or {}
+        mirrors = self._config.mirrors or recorded.get("mirrors", [])
+        # Only a manifest session records whole-chunk digests.
+        from_manifest = any(c.expected_hash for c in state.chunks)
+        manifest_path = self._config.manifest_path or recorded.get("manifest_path")
+        self._sub_blocks = {}
+        load_error = ""
+        if manifest_path:
+            try:
+                # Digests apply only to the exact ranges they were computed over.
+                ranges = {(c.index, c.start_byte, c.end_byte) for c in state.chunks}
+                entries = self._load_manifest_chunks(state.file_size, manifest_path) or []
+                matching = {c.index for c in entries if (c.index, c.start_byte, c.end_byte) in ranges}
+                self._sub_blocks = {i: d for i, d in self._sub_blocks.items() if i in matching}
+            except (ReliaDLError, OSError) as err:
+                load_error = f"Manifest {manifest_path} could not be loaded, so localized repair is off: {err}"
+        policy = resolve_policy(
+            origin_url=state.url,
+            adaptive_chunks=self._config.adaptive_chunk_sizing or bool(recorded.get("adaptive_chunk_sizing")),
+            adaptive_mirrors=self._config.adaptive_mirror_routing
+            or bool(recorded.get("adaptive_mirror_routing")),
+            mirrors=mirrors,
+            manifest=from_manifest,
+            sub_block_repair=bool(self._sub_blocks),
+        )
+        if load_error:
+            policy = replace(policy, warnings=(*policy.warnings, load_error))
+        self.scheduling_policy = policy
+        state.scheduling = self._recorded_scheduling(policy, manifest_path if from_manifest else None)
+        return policy
+
+    @staticmethod
+    def _recorded_scheduling(
+        policy: SchedulingPolicy, manifest_path: Optional[str]
+    ) -> Optional[dict]:
+        recorded: dict = {}
+        if policy.adaptive_chunks:
+            recorded["adaptive_chunk_sizing"] = True
+        if policy.adaptive_mirrors:
+            recorded["adaptive_mirror_routing"] = True
+            recorded["mirrors"] = list(policy.mirrors)
+        if manifest_path:
+            # Absolute, so that resume works from another directory.
+            recorded["manifest_path"] = str(Path(manifest_path).resolve())
+        return recorded or None
+
+    def _load_manifest_chunks(
+        self, file_size: int, path: Optional[str]
+    ) -> Optional[list[ChunkState]]:
+        """
+        Load a manifest and adopt its partition and digests.
+
+        Returns None when no manifest is given. A manifest is what makes
         per-chunk and per-sub-block verification possible at all: without one the
         engine can only check the whole file at the end, and a corrupt byte is
         not attributable to any chunk.
@@ -398,7 +503,6 @@ class DownloadEngine:
         hashes were computed over exactly those ranges; re-partitioning the file
         would make every digest meaningless.
         """
-        path = getattr(self._config, "manifest_path", None)
         if not path:
             return None
         manifest = load_manifest(path)
@@ -415,7 +519,6 @@ class DownloadEngine:
             # Raises ManifestError on mismatch.
             manifest.verify_merkle_root()
 
-        self._sub_blocks = {}
         chunks: list[ChunkState] = []
         for entry in manifest.chunks:
             chunks.append(
@@ -440,22 +543,16 @@ class DownloadEngine:
         self,
         url: str,
         file_size: int,
-        *,
-        planned_through: int = 0,
+        policy: SchedulingPolicy,
     ) -> TransferScheduler:
-        """
-        Construct the scheduling seam for one transfer.
-
-        ``planned_through`` is the first byte not yet covered by an existing
-        chunk plan, which is non-zero only on resume.
-        """
-        scheduler = TransferScheduler(
+        """Construct the scheduling seam for one transfer."""
+        return TransferScheduler(
             origin_url=url,
             file_size=file_size,
             fixed_chunk_size=self._config.chunk_size_bytes,
-            adaptive_chunk_sizing=getattr(self._config, "adaptive_chunk_sizing", False),
-            adaptive_mirror_routing=getattr(self._config, "adaptive_mirror_routing", False),
-            mirrors=getattr(self._config, "mirrors", ()) or (),
+            adaptive_chunk_sizing=policy.adaptive_chunks,
+            adaptive_mirror_routing=policy.adaptive_mirrors,
+            mirrors=policy.mirrors,
             hash_algorithm=self._config.hash_algorithm,
             # Never plan fewer chunks per batch than there are workers, or the
             # pool would start partly idle and the first refill would be a
@@ -463,9 +560,6 @@ class DownloadEngine:
             plan_batch=max(DEFAULT_PLAN_BATCH, self._config.max_parallel_workers),
             workers=self._config.max_parallel_workers,
         )
-        if planned_through:
-            scheduler.advance_to(planned_through)
-        return scheduler
 
     async def _run(
         self,
@@ -487,7 +581,12 @@ class DownloadEngine:
             if not chunk.status.is_successful:
                 self._reset_chunk(chunk)
                 queue.put_nowait(chunk)
+        # A resumed adaptive session may have little or nothing left of what was
+        # planned, and the worker count below is taken from the queue.
+        while queue.qsize() < self._config.max_parallel_workers and self._refill_queue(queue, state):
+            pass
 
+        self._announce_policy()
         self._state_manager.save(state, state_path)
         worker_count = min(self._config.max_parallel_workers, max(1, queue.qsize()))
         logger.info(
@@ -529,6 +628,16 @@ class DownloadEngine:
             shutdown_waiter.cancel()
 
         return await self._finalize(state, state_path, writer)
+
+    def _announce_policy(self) -> None:
+        policy = self.scheduling_policy
+        if policy is None:
+            return
+        logger.info("download.policy", **policy.as_dict())
+        for warning in policy.warnings:
+            logger.warning("scheduling.no_effect", reason=warning)
+        if self._policy_callback is not None:
+            self._policy_callback(policy)
 
     async def _worker(
         self,

@@ -27,6 +27,9 @@ execution path exists, which is the distinction this table is for.
 **Status: Wired** (opt-in, `--adaptive-chunks`) — `reliadl/algorithms/adaptive_chunker.py`,
 reached via `reliadl/scheduling.py`
 
+A manifest fixes the chunk boundaries, so the two cannot be combined. `resume` keeps
+sizing adaptively from exactly where the recorded partition ends.
+
 **Provenance:** standard square-root cost tradeoff. Our contribution is the
 per-segment loss rescaling, not the formula.
 
@@ -171,6 +174,9 @@ estimate, not an online learning algorithm with a regret guarantee.
 
 **Status: Wired** (opt-in, `--adaptive-mirrors`) — `reliadl/algorithms/mirror_bandit.py`,
 reached via `reliadl/scheduling.py`
+
+Routing needs at least one mirror other than the source URL. `resume` restores the
+mirror list, but not the learned weights.
 
 **Provenance:** EXP3 and EXP3.S are Auer, Cesa-Bianchi, Freund and Schapire (2002).
 The implementation and the decay measurement are ours; the algorithm is not.

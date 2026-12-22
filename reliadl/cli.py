@@ -52,6 +52,7 @@ from reliadl.manifest import (
     public_key_to_pem,
 )
 from reliadl.models import DownloadConfig, DownloadResult, DownloadState, ProgressReport
+from reliadl.scheduling import SchedulingPolicy, alternative_mirrors
 from reliadl.state_manager import StateManager
 
 logger = get_logger("reliadl.cli")
@@ -863,6 +864,32 @@ def _engine_config(args: argparse.Namespace) -> DownloadConfig:
     )
 
 
+def _scheduling_conflict(args: argparse.Namespace, config: DownloadConfig) -> Optional[str]:
+    """
+    Name a flag on this command line that cannot do anything, if there is one.
+
+    Only explicit flags are rejected. The same settings from a config file may be
+    shared defaults, so the engine warns about those instead.
+    """
+    if (args.adaptive_mirrors or args.mirror) and not alternative_mirrors(args.url, config.mirrors):
+        flag = "--mirror" if args.mirror else "--adaptive-mirrors"
+        return (
+            f"{flag} has no effect without a second source: pass --mirror URL with an address "
+            "other than --url (mirrors listed inside a manifest are not used)."
+        )
+    if config.manifest_path:
+        for given, flag in ((args.adaptive_chunks, "--adaptive-chunks"), (args.chunk_size, "--chunk-size")):
+            if given:
+                return f"{flag} cannot be combined with a manifest, which fixes the chunk boundaries."
+    return None
+
+
+def _print_policy(policy: SchedulingPolicy) -> None:
+    print(f"[INFO] Scheduling: {policy.describe()}")
+    for warning in policy.warnings:
+        print(f"[WARN] {warning}")
+
+
 def _print_progress(report: ProgressReport) -> None:
     """Render a single self-overwriting progress line on an interactive stderr."""
     eta = report.estimated_remaining_seconds
@@ -938,8 +965,16 @@ def run_download(args: argparse.Namespace) -> int:
     except (ReliaDLError, ValueError) as err:
         print(f"[ERROR] Invalid configuration: {err}")
         return 1
+    conflict = _scheduling_conflict(args, config)
+    if conflict:
+        print(f"[ERROR] {conflict}")
+        return 1
 
-    engine = DownloadEngine(config, progress_callback=_print_progress if sys.stderr.isatty() else None)
+    engine = DownloadEngine(
+        config,
+        progress_callback=_print_progress if sys.stderr.isatty() else None,
+        policy_callback=_print_policy,
+    )
     return _run_engine_session(engine, lambda: engine.download(url, output, expected_hash=args.expected_hash))
 
 
@@ -957,7 +992,16 @@ def run_resume(args: argparse.Namespace) -> int:
         print(f"[ERROR] Invalid configuration: {err}")
         return 1
 
-    engine = DownloadEngine(config, progress_callback=_print_progress if sys.stderr.isatty() else None)
+    def report(policy: SchedulingPolicy) -> None:
+        _print_policy(policy)
+        if args.chunk_size is not None and not policy.adaptive_chunks:
+            print("[WARN] --chunk-size has no effect: the chunk layout in the state file is kept.")
+
+    engine = DownloadEngine(
+        config,
+        progress_callback=_print_progress if sys.stderr.isatty() else None,
+        policy_callback=report,
+    )
     return _run_engine_session(engine, lambda: engine.resume(state_file))
 
 
@@ -986,6 +1030,23 @@ def run_verify(args: argparse.Namespace) -> int:
 # ─────────────────────────────────────────────────────────────────────────────
 # CLI Parser Definition & Main Dispatcher
 # ─────────────────────────────────────────────────────────────────────────────
+
+class _RemovedFlag(argparse.Action):
+    """Fail with the replacement's name instead of argparse's "unrecognized arguments"."""
+
+    def __init__(self, option_strings: Sequence[str], dest: str, replacement: str, **kwargs: Any) -> None:
+        super().__init__(option_strings, dest, nargs=0, help=argparse.SUPPRESS, **kwargs)
+        self.replacement = replacement
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: Optional[str] = None,
+    ) -> None:
+        parser.error(f"{option_string} was removed; use {self.replacement}")
+
 
 def _add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     """Options shared by the commands that drive the download engine."""
@@ -1028,6 +1089,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="URL",
         help="Additional URL serving the same payload; repeatable. Implies --adaptive-mirrors",
     )
+    p_dl.add_argument("--adachunk", action=_RemovedFlag, replacement="--adaptive-chunks")
+    p_dl.add_argument("--whittle", action=_RemovedFlag, replacement="--adaptive-mirrors with --mirror URL")
     p_dl.add_argument("--expected-hash", "--sha256", dest="expected_hash", help="Expected SHA-256 of the whole file")
     p_dl.add_argument(
         "--manifest",
@@ -1035,8 +1098,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Signed .cgmanifest describing the chunk partition. When it carries "
             "per-sub-block digests, a corrupt chunk is abandoned at the first bad "
-            "64 KB block and only the remainder is re-fetched. Adopting the "
-            "manifest's partition disables --adaptive-chunks."
+            "64 KB block and only the remainder is re-fetched. The manifest fixes "
+            "the partition, so it cannot be combined with --adaptive-chunks or --chunk-size."
         ),
     )
     _add_engine_arguments(p_dl)
