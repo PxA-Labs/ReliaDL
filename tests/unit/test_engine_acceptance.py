@@ -10,11 +10,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import signal
+import time
 import unittest
+from unittest import mock
 
 from reliadl.download_engine import DownloadEngine
 from reliadl.exceptions import DownloadCancelledError
 from reliadl.models import ChunkStatus, DownloadResult, DownloadStatus, ProgressReport
+from reliadl.rate_limiter import TokenBucketRateLimiter
 from reliadl.state_manager import StateManager
 from tests.unit.test_download_engine import DownloadEngineTestBase, _config
 from tests.unit.test_session_lock import POSIX, LockTestBase
@@ -28,12 +31,25 @@ class TestRateLimit(DownloadEngineTestBase):
     async def test_the_whole_transfer_is_within_three_percent_of_the_limit(self) -> None:
         limit = MB
         engine = DownloadEngine(_config(max_bandwidth_bytes_per_sec=limit))
+        admitted: list[float] = []
+        acquire = TokenBucketRateLimiter.acquire
 
-        result = await engine.download(self.server.url, self.output)
+        async def timed(limiter: TokenBucketRateLimiter, amount: int) -> float:
+            waited = await acquire(limiter, amount)
+            admitted.append(time.monotonic())
+            return waited
+
+        started = time.monotonic()
+        with mock.patch.object(TokenBucketRateLimiter, "acquire", timed):
+            await engine.download(self.server.url, self.output)
 
         self.assertEqual(self.output.read_bytes(), self.payload)
-        rate = self.payload_size / result.elapsed_seconds
-        self.assertAlmostEqual(rate, limit, delta=0.03 * limit, msg=f"{result.elapsed_seconds:.3f}s")
+        # Up to the last byte let through: the fsync, hash and saves that follow
+        # take as long as the disk does, and are no part of the rate.
+        seconds = max(admitted) - started
+        self.assertAlmostEqual(
+            self.payload_size / seconds, limit, delta=0.03 * limit, msg=f"{seconds:.3f}s"
+        )
 
 
 class TestRateLimitAfterIdling(DownloadEngineTestBase):

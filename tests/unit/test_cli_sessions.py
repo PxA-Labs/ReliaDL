@@ -340,7 +340,6 @@ class TestClean(SessionTestBase):
         self.assertEqual(snapshot(self.tmp), {})
 
 
-@unittest.skipUnless(POSIX, "Windows refuses to delete an open file by itself")
 class TestDamagedState(SessionTestBase):
     """Damage that the JSON parser or int() would turn into a traceback."""
 
@@ -422,8 +421,7 @@ class TestStateDirectoryMayNotBeOpened(SessionTestBase):
     def test_a_state_directory_without_permissions(self) -> None:
         save_session(self.target)
         self.refuse(self.target.parent / ".ReliaDL")
-        # Listing a directory that may not be read finds nothing rather than failing.
-        self.assert_all_report_an_error([c for c in self.commands() if c[-1] != str(self.target.parent)])
+        self.assert_all_report_an_error(self.commands())
 
     def test_a_link_into_a_directory_that_may_not_be_entered(self) -> None:
         private = self.target.parent / "private"
@@ -439,6 +437,7 @@ class TestStateDirectoryMayNotBeOpened(SessionTestBase):
             asyncio.run(DownloadEngine(_config()).resume(state))
 
 
+@unittest.skipUnless(POSIX, "Windows refuses to delete an open file by itself")
 class TestCleanDuringADownload(DownloadEngineTestBase):
     """A real engine is mid-session; clean must not pull its files away."""
 

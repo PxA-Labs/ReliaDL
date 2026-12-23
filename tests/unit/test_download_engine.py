@@ -484,14 +484,13 @@ class TestFailingSync(DownloadEngineTestBase):
             chunks=plan_chunks(MB, MB),
         )
         state.chunks[0].mark_complete("0" * 64)
-        writer = SparseFileWriter(self.tmp / "f.part", MB)
-        self.addCleanup(writer.close)
-        with self.failing_sync(1):
-            with self.assertRaises(StorageError):
+        with SparseFileWriter(self.tmp / "f.part", MB) as writer:
+            with self.failing_sync(1):
+                with self.assertRaises(StorageError):
+                    await engine._maybe_checkpoint(state, self.state_path, writer, force=True)
                 await engine._maybe_checkpoint(state, self.state_path, writer, force=True)
-            await engine._maybe_checkpoint(state, self.state_path, writer, force=True)
 
-        self.assertFalse(self.state_path.exists())
+            self.assertFalse(self.state_path.exists())
 
     async def test_chunks_of_an_earlier_session_stay_claimed(self) -> None:
         self.server.fail_once = {2 * MB: 404}
@@ -532,27 +531,25 @@ class TestCheckpointClaims(DownloadEngineTestBase):
             chunks=plan_chunks(2 * MB, MB),
         )
         state.chunks[0].mark_complete("0" * 64)
-        writer = SparseFileWriter(self.tmp / "f.part", 2 * MB)
-        self.addCleanup(writer.close)
+        with SparseFileWriter(self.tmp / "f.part", 2 * MB) as writer:
+            with mock.patch.object(SparseFileWriter, "sync", held):
+                checkpoint = asyncio.create_task(
+                    engine._maybe_checkpoint(state, self.state_path, writer, force=True)
+                )
+                self.assertTrue(await asyncio.to_thread(syncing.wait, 10))
+                state.chunks[1].mark_complete("1" * 64)
+                release.set()
+                await checkpoint
 
-        with mock.patch.object(SparseFileWriter, "sync", held):
-            checkpoint = asyncio.create_task(
-                engine._maybe_checkpoint(state, self.state_path, writer, force=True)
+            saved = StateManager().load(self.state_path)
+            self.assertEqual(
+                [c.status for c in saved.chunks], [ChunkStatus.COMPLETE, ChunkStatus.PENDING]
             )
-            self.assertTrue(await asyncio.to_thread(syncing.wait, 10))
-            state.chunks[1].mark_complete("1" * 64)
-            release.set()
-            await checkpoint
+            self.assertIsNone(saved.chunks[1].computed_hash)
+            self.assertEqual(state.chunks[1].status, ChunkStatus.COMPLETE)  # the session keeps it
 
-        saved = StateManager().load(self.state_path)
-        self.assertEqual(
-            [c.status for c in saved.chunks], [ChunkStatus.COMPLETE, ChunkStatus.PENDING]
-        )
-        self.assertIsNone(saved.chunks[1].computed_hash)
-        self.assertEqual(state.chunks[1].status, ChunkStatus.COMPLETE)  # the session keeps it
-
-        await engine._maybe_checkpoint(state, self.state_path, writer, force=True)
-        self.assertEqual(len(StateManager().load(self.state_path).completed_chunks), 2)
+            await engine._maybe_checkpoint(state, self.state_path, writer, force=True)
+            self.assertEqual(len(StateManager().load(self.state_path).completed_chunks), 2)
 
 
 class TestFailingSaveAtTeardown(DownloadEngineTestBase):
@@ -579,8 +576,12 @@ class TestFailingSaveAtTeardown(DownloadEngineTestBase):
         self.server.gate_from = 0
         with self.failing_save(), capture_logs() as logs:
             task = asyncio.create_task(DownloadEngine(_config()).download(self.server.url, self.output))
-            while not self.state_path.exists():
-                await asyncio.sleep(0.02)
+
+            async def saved_once() -> None:
+                while not self.state_path.exists() and not task.done():
+                    await asyncio.sleep(0.02)
+
+            await asyncio.wait_for(saved_once(), timeout=10)
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await task
