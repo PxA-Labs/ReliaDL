@@ -447,7 +447,6 @@ class DownloadEngine:
                         expected_hash=digest,
                         computed_hash=fetch.digests[algorithm],
                     )
-            fetch.publish(output)
         except DownloadCancelledError:
             fetch.discard()
             raise DownloadCancelledError(self._stream_interrupted(fetch, output)) from None
@@ -458,6 +457,18 @@ class DownloadEngine:
             self._active_workers = 0
 
         confirmed = bool(required) or fetch.total is not None
+        try:
+            fetch.publish(output)
+        except ReliaDLError as err:
+            # Only the name is wrong, so the file is not discarded like the rest.
+            part = output.with_name(output.name + PART_SUFFIX)
+            doubt = "" if confirmed else " (the server sent no length, so check that it is complete)"
+            raise StorageError(
+                f"Could not move the finished download to {output}: {err.__cause__}. It is kept in "
+                f"{part}{doubt}; rename it to {output.name} yourself: downloading again would replace it",
+                path=str(output),
+                cause=err,
+            ) from err
         if not confirmed:
             logger.warning(
                 "download.completeness_unconfirmed",
@@ -1269,7 +1280,11 @@ class DownloadEngine:
         verified = False
         if self._config.verify_on_complete or state.expected_file_hash:
             state.status = DownloadStatus.VERIFYING
-            file_hash = await asyncio.to_thread(compute_file_hash, part_path, state.hash_algorithm)
+            try:
+                file_hash = await asyncio.to_thread(compute_file_hash, part_path, state.hash_algorithm)
+            except (OSError, StorageError) as err:
+                problem = f"Could not hash {part_path}: {err}"
+                raise self._keep_for_resume(state, state_path, part_path, problem, err) from err
             if state.expected_file_hash:
                 if not constant_time_compare(file_hash, state.expected_file_hash):
                     state.status = DownloadStatus.FAILED
@@ -1280,7 +1295,11 @@ class DownloadEngine:
                     )
                 verified = True
 
-        os.replace(part_path, output)
+        try:
+            os.replace(part_path, output)
+        except OSError as err:
+            problem = f"Could not move the finished download to {output}: {err}"
+            raise self._keep_for_resume(state, state_path, part_path, problem, err) from err
         self._remove_state(state_path)
         state.status = DownloadStatus.COMPLETE
         self._emit_progress(force=True)
@@ -1299,6 +1318,30 @@ class DownloadEngine:
             elapsed_seconds=elapsed,
             average_speed_bps=fetched / elapsed if elapsed > 0 else 0.0,
             download_id=state.download_id,
+        )
+
+    def _keep_for_resume(
+        self, state: DownloadState, state_path: Path, part_path: Path, problem: str, cause: Exception
+    ) -> StorageError:
+        """
+        Every byte is in and synced, but the session cannot finish: claim it all.
+
+        Returns:
+            The error to raise, which says how to finish without fetching again.
+        """
+        state.status = DownloadStatus.FAILED
+        unsaved = self._try_save_state(state, state_path)
+        resume = f"reliadl resume --state-file {state_path}"
+        advice = (
+            f"The state could not be updated ({unsaved.message}), so '{resume}' may download "
+            "some chunks again"
+            if unsaved
+            else f"Finish it with: {resume}"
+        )
+        return StorageError(
+            f"{problem}. The finished data is kept in {part_path}. {advice}",
+            path=str(part_path),
+            cause=cause,
         )
 
     # ── Helpers ────────────────────────────────────────────────────────────

@@ -412,7 +412,8 @@ class TestFallbackFailures(_Base):
         self.output.mkdir()
         with self.assertRaises(StorageError):
             self.fetch()
-        self.assertFalse(self.part.exists())
+        # Only the rename failed, so the finished file is not thrown away.
+        self.assertEqual(self.part.read_bytes(), self.payload)
 
 
 class TestEmptyFile(_Base):
@@ -853,6 +854,35 @@ class TestCommandLine(_Base):
             code, out = self.cli()
         self.assertEqual(code, 130)
         self.assertNotIn("reliadl resume", out)
+
+    def test_a_finished_file_that_cannot_be_moved_is_kept(self) -> None:
+        self.output.write_bytes(b"old")
+        part = self.output.resolve().with_name(self.output.name + ".part")
+        real = os.replace
+
+        def replace(source: object, target: object) -> None:
+            if str(target) == str(self.output.resolve()):
+                raise PermissionError(13, "The process cannot access the file")
+            real(source, target)  # type: ignore[arg-type]
+
+        with mock.patch("os.replace", replace):
+            code, out = self.cli()
+
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"It is kept in {part}", out)
+        self.assertIn(f"rename it to {self.output.name}", out)
+        self.assertIn("downloading again would replace it", out)
+        self.assertEqual(part.read_bytes(), self.payload)
+        self.assertEqual(self.output.read_bytes(), b"old")
+
+        # Nothing ties the file to a session, so neither command may treat it as one.
+        for argv in (["status", str(self.output)], ["clean", str(self.output), "--yes"]):
+            text = io.StringIO()
+            with redirect_stdout(text):
+                code = cli.main(argv)
+            self.assertEqual(code, 1, text.getvalue())
+            self.assertIn(f"{part} exists, but no state file ties it", text.getvalue())
+        self.assertEqual(part.read_bytes(), self.payload)
 
     def test_progress_line_with_an_unknown_total(self) -> None:
         self.server.framing = "chunked"

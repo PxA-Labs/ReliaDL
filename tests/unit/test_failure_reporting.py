@@ -196,6 +196,16 @@ DAMAGE: dict[str, Any] = {
     "size as text": lambda t: _edit(t, file_size="4"),
     "creation time a number": lambda t: _edit(t, created_at=5),
     "unknown status number": lambda t: _edit(t, status=5),
+    "size a boolean": lambda t: _edit(t, file_size=True),
+    "null byte in a path": lambda t: _edit(t, output_path="a\0b"),
+    "scheduling a number": lambda t: _edit(t, scheduling=5),
+    "scheduling a list": lambda t: _edit(t, scheduling=[]),
+    "mirrors a number": lambda t: _edit(t, scheduling={"mirrors": 5, "adaptive_mirror_routing": True}),
+    "mirrors one text": lambda t: _edit(t, scheduling={"mirrors": "http://a/f"}),
+    "mirror not text": lambda t: _edit(t, scheduling={"mirrors": [5]}),
+    "manifest path a number": lambda t: _edit(t, scheduling={"manifest_path": 5}),
+    "sizing flag as text": lambda t: _edit(t, scheduling={"adaptive_chunk_sizing": "yes"}),
+    "routing flag a number": lambda t: _edit(t, scheduling={"adaptive_mirror_routing": 1}),
 }
 
 
@@ -223,6 +233,23 @@ class TestMalformedState(SessionTestBase):
                     StateManager().load(state_path)
                 code, out = run_cli("resume", "--state-file", str(state_path))
                 self.assertEqual(code, 1, out)
+
+
+class TestRecordedSchedulingStillLoads(SessionTestBase):
+    def test_with_and_without_it(self) -> None:
+        state_path = save_session(self.target, saves=1)
+        valid = state_path.read_text()
+        written = {
+            "adaptive_chunk_sizing": True,
+            "adaptive_mirror_routing": True,
+            "mirrors": ["http://a/f"],
+            "manifest_path": str(self.tmp / "manifest.json"),
+        }
+        self.assertIsNone(StateManager().load(state_path).scheduling)
+        for scheduling in (None, {}, written):
+            with self.subTest(scheduling=scheduling):
+                state_path.write_text(_edit(valid, scheduling=scheduling))
+                self.assertEqual(StateManager().load(state_path).scheduling, scheduling)
 
 
 class TestResumeFromBackupOfMalformedState(DownloadEngineTestBase):
@@ -342,6 +369,92 @@ class TestWriterIsClosedOnFailure(DownloadEngineTestBase):
                     with self.assertRaises(RuntimeError):
                         await DownloadEngine(_config()).resume(self.state_path)
                 self.assertEqual([w.is_closed for w in made], [True])
+
+
+@contextlib.contextmanager
+def rename_refused(destination: Path) -> Iterator[None]:
+    """Renaming onto ``destination`` fails, as on Windows while it is open elsewhere."""
+    real = os.replace
+
+    def replace(source: Any, target: Any) -> None:
+        if Path(target) == destination.resolve():
+            raise PermissionError(13, "The process cannot access the file")
+        real(source, target)
+
+    with mock.patch("os.replace", replace):
+        yield
+
+
+class TestFinishedDownloadThatCannotBeMoved(DownloadEngineTestBase):
+    def engine(self) -> DownloadEngine:
+        # No checkpoint before the end: only the final save can claim the chunks.
+        return DownloadEngine(_config(checkpoint_interval_chunks=1000, checkpoint_interval_seconds=3600.0))
+
+    @property
+    def part(self) -> Path:
+        return self.output.with_name(self.output.name + ".part")
+
+    async def test_the_data_is_kept_and_resume_downloads_nothing(self) -> None:
+        self.output.write_bytes(b"old")
+        with rename_refused(self.output):
+            with self.assertRaises(StorageError) as caught:
+                await self.engine().download(self.server.url, self.output)
+
+        message = caught.exception.message
+        self.assertIn(str(self.output.resolve()), message)
+        self.assertIn("kept", message)
+        self.assertIn(f"reliadl resume --state-file {self.state_path.resolve()}", message)
+        self.assertEqual(self.output.read_bytes(), b"old")
+        self.assertEqual(self.part.read_bytes(), self.payload)
+        state = StateManager().load(self.state_path)
+        self.assertEqual(len(state.completed_chunks), len(state.chunks))
+
+        self.server.ranged_bytes_served = 0
+        result = await self.engine().resume(self.state_path)
+
+        self.assertEqual(self.server.ranged_bytes_served, 0)
+        self.assertEqual(result.file_hash, self.digest)
+        self.assertEqual(self.output.read_bytes(), self.payload)
+        self.assertFalse(self.state_path.exists())
+
+    async def test_the_cli_reports_it(self) -> None:
+        with rename_refused(self.output):
+            code, out = await asyncio.to_thread(
+                run_cli, "download", "--url", self.server.url, "--output", str(self.output),
+                "--chunk-size", "1MB",
+            )
+
+        self.assertEqual(code, 1, out)
+        self.assertIn("[ERROR] Could not move the finished download", out)
+        self.assertIn("reliadl resume --state-file", out)
+
+    async def test_a_failing_save_is_not_hidden_behind_the_resume_command(self) -> None:
+        def every_chunk_in(state: DownloadState) -> bool:
+            return state.status == DownloadStatus.FAILED
+
+        with rename_refused(self.output), save_fails_when(every_chunk_in):
+            with self.assertRaises(StorageError) as caught:
+                await self.engine().download(self.server.url, self.output)
+
+        self.assertIn("disk full", caught.exception.message)
+        self.assertIn("may download some chunks again", caught.exception.message)
+        self.assertEqual(self.part.read_bytes(), self.payload)
+
+    async def test_a_file_that_cannot_be_hashed_is_an_error_and_is_kept(self) -> None:
+        for failure in (OSError(5, "Input/output error"), StorageError("Failed to read file")):
+            with self.subTest(type(failure).__name__):
+                with mock.patch("reliadl.download_engine.compute_file_hash", side_effect=failure):
+                    code, out = await asyncio.to_thread(
+                        run_cli, "download", "--url", self.server.url, "--output", str(self.output),
+                        "--chunk-size", "1MB",
+                    )
+
+                self.assertEqual(code, 1, out)
+                self.assertIn("[ERROR] Could not hash", out)
+                self.assertEqual(self.part.read_bytes(), self.payload)
+                state = StateManager().load(self.state_path)
+                self.assertEqual(len(state.completed_chunks), len(state.chunks))
+                self.assertFalse(self.output.exists())
 
 
 class TestBackupIsOnDiskBeforeTheStateIsTruncated(SessionTestBase):

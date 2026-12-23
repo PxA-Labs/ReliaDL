@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **engine**: A failed state save while stopping no longer replaces the original error or cancellation
 - **cli**: A state file or `.ReliaDL` that may not be opened is reported as an error instead of a traceback
 - **proxy**: A malformed reply to `CONNECT` no longer leaks the socket
+- **engine**: A finished download that cannot be hashed or renamed into place is kept, with a normal error instead of a traceback or deletion
+- **state**: A damaged `scheduling` record in a state file falls back to the backup
 - **cli**: Ctrl+C no longer reports the state as saved when saving it failed
 - **state**: A state file of the wrong shape (a renamed key, `[]`, `null`) now falls back to the backup instead of raising a traceback
 - **state**: The backup and its directory entry are synced before the in-place write fallback truncates the state file
