@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import shlex
 import stat
 import sys
 from dataclasses import dataclass
@@ -20,7 +19,7 @@ from typing import Any, Optional
 from reliadl.config import format_size
 from reliadl.download_engine import PART_SUFFIX
 from reliadl.exceptions import ReliaDLError, StateCorruptedError, StateNotFoundError, TargetBusyError
-from reliadl.fs import is_dir, is_file
+from reliadl.fs import is_dir, is_file, resume_command
 from reliadl.logger import redact_credentials
 from reliadl.models import DownloadState
 from reliadl.session_lock import blocked_directory, lock_target
@@ -139,7 +138,7 @@ def _status_of_target(target: Path, manager: StateManager) -> int:
     print(f"Source     : {redact_credentials(data['url'])}")
     if data["recovered_from_backup"]:
         print("Note       : the state file is unusable; this is its backup (nothing modified)")
-    print(f"Resume     : reliadl resume --state-file {shlex.quote(str(paths.state))}")
+    print(f"Resume     : {resume_command(paths.state)}")
     return 0
 
 

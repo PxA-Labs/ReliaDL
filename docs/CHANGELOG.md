@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **state**: The backup and its directory entry are synced before the in-place write fallback truncates the state file
 - **state**: A file or directory that may not be looked at is no longer treated as missing on Python 3.14 and later
 - **engine**: Worker errors and failed saves are logged instead of being replaced or dropped, and the partial file is closed when a session fails before fetching
+- **cli**: The `reliadl resume --state-file` command in messages is quoted for the shell, so a path with spaces can be pasted
 - **packaging**: Sync Dockerfile, reliadl.spec, and mkdocs.yml with master and reliadl package structure
 - **ci**: Resolve template variables for nFPM in packages.yml
 - **packaging**: Remove Markdown changelog parsing from nFPM spec and bundle as doc

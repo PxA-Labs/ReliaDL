@@ -43,7 +43,7 @@ from reliadl.exceptions import (
     StorageError,
     SubBlockCorruptedError,
 )
-from reliadl.fs import exists, is_file
+from reliadl.fs import exists, is_file, resume_command
 from reliadl.hash_verifier import (
     StreamingHashVerifier,
     compute_file_hash,
@@ -877,7 +877,7 @@ class DownloadEngine:
                 if unsaved:  # "resume with ..." would promise what is not there
                     raise unsaved
                 raise DownloadCancelledError(
-                    f"Download interrupted; resume with: reliadl resume --state-file {state_path}",
+                    f"Download interrupted; resume with: {resume_command(state_path)}",
                     state_file=str(state_path),
                 )
         except asyncio.CancelledError:
@@ -1271,7 +1271,7 @@ class DownloadEngine:
             self._try_save_state(state, state_path)
             raise ReliaDLError(
                 "Fetched chunks do not cover the file exactly, so it was not saved; "
-                f"complete it with: reliadl resume --state-file {state_path}"
+                f"complete it with: {resume_command(state_path)}"
             )
         part_path = writer.target_path
         output = Path(state.target_path)
@@ -1331,10 +1331,10 @@ class DownloadEngine:
         """
         state.status = DownloadStatus.FAILED
         unsaved = self._try_save_state(state, state_path)
-        resume = f"reliadl resume --state-file {state_path}"
+        resume = resume_command(state_path)
         advice = (
-            f"The state could not be updated ({unsaved.message}), so '{resume}' may download "
-            "some chunks again"
+            f"The state could not be updated ({unsaved.message}), so this may download some "
+            f"chunks again: {resume}"
             if unsaved
             else f"Finish it with: {resume}"
         )
