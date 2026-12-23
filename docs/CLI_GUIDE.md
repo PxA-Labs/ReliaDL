@@ -65,7 +65,9 @@ reliadl download --url URL --output OUTPUT_PATH [OPTIONS]
 | `--url` | Yes | Source HTTP/HTTPS URL of target payload |
 | `--output`, `-o` | Yes | Target destination file path |
 | `--adaptive-chunks` | No | Size chunks from measured bandwidth, RTT and loss (BL-DCS) instead of a fixed size |
-| `--adaptive-mirrors` | No | Route range requests across mirrors with an EXP3.S adversarial bandit |
+| `--adaptive-mirrors` | No | Route range requests across mirrors with an EXP3.S adversarial bandit; needs at least one mirror from `--mirror` or `download.mirrors` |
+| `--mirror` | No | Another URL serving the same payload; repeatable. Implies `--adaptive-mirrors` |
+| `--manifest` | No | `.cgmanifest` that fixes the chunk partition and supplies the digests |
 | `--expected-hash`, `--sha256` | No | Expected SHA-256 of the whole file; the download fails if it does not match |
 | `--workers`, `-j` | No | Parallel connections, 1–32 (default: `download.max_parallel_workers`, 4) |
 | `--chunk-size` | No | Chunk size such as `8MB`, 1MB–256MB (default: `download.chunk_size`) |
@@ -84,8 +86,21 @@ reliadl download \
   --url "https://cdn.example.com/datasets/models_v2.tar.gz" \
   --output "./downloads/models_v2.tar.gz" \
   --adaptive-chunks \
-  --adaptive-mirrors
+  --mirror "https://mirror.example.org/datasets/models_v2.tar.gz"
 ```
+
+**Scheduling flags that cannot apply** are errors (exit status `1`, nothing is downloaded):
+
+- `--adaptive-mirrors` or `--mirror` when no mirror differs from `--url`. Mirrors listed inside a manifest are not used.
+- `--adaptive-chunks` or `--chunk-size` together with a manifest.
+
+The same settings coming from a configuration file or the Python API may be shared defaults, so they only produce a warning, as do `download.mirrors` entries when adaptive mirror routing is off. Every session prints what it will actually do and logs it as the `download.policy` event (each warning as `scheduling.no_effect`):
+
+```
+[INFO] Scheduling: chunks=adaptive, mirrors=routed across 2 endpoints, sub-block repair=off
+```
+
+The former `--adachunk` and `--whittle` flags are rejected with the name of their replacement.
 
 ---
 
@@ -103,9 +118,11 @@ reliadl resume --state-file STATE_FILE_PATH
 | Parameter | Required | Description |
 |---|---|---|
 | `--state-file` | Yes | Absolute or relative path to `.state` checkpoint file |
-| `--workers`, `--chunk-size`, `--limit-rate`, `--config` | No | As for `download`; the chunk layout recorded in the state file is kept |
+| `--workers`, `--chunk-size`, `--limit-rate`, `--config` | No | As for `download`; the chunk layout recorded in the state file is kept, so `--chunk-size` only matters to the part an adaptive session had not planned yet (a warning says when it does nothing) |
 
 Before continuing, the remote file is probed again: if its size or `ETag` has changed, the resume is refused. Every chunk the state file marks complete is re-hashed from `<output>.part`, and any that no longer match are downloaded again.
+
+`resume` takes no scheduling flags. It restores what the state file records: adaptive chunk sizing, mirror routing with its mirror URLs, and the manifest path (for localized repair; if that file cannot be loaded, a warning says so and whole-chunk hashes are still checked). A configuration file can add a policy or replace the mirror list, but cannot switch a recorded one off; adaptive sizing has nothing to do once the state file plans every byte, and a warning says so. State files written by earlier releases record none of this and resume with the configured settings. A state file that does record it cannot be read by earlier releases; default sessions are unaffected.
 
 **Example**:
 ```bash

@@ -294,6 +294,9 @@ class DownloadState:
     chunks: list[ChunkState] = field(default_factory=list)
     statistics: Optional[DownloadStatistics] = None
     version: str = "1.0.0"
+    # Scheduling settings the session ran with, so that resume can restore them.
+    # None for a default session.
+    scheduling: Optional[dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         """Default output_path to target_path when not explicitly provided."""
@@ -339,7 +342,7 @@ class DownloadState:
 
     def to_dict(self) -> dict[str, Any]:
         """Convert download state to a JSON-compatible dictionary."""
-        return {
+        data = {
             "version": self.version,
             "download_id": self.download_id,
             "url": self.url,
@@ -356,6 +359,11 @@ class DownloadState:
             "chunks": [chunk.to_dict() for chunk in self.chunks],
             "statistics": self.statistics.to_dict() if self.statistics else None,
         }
+        # Written only when a policy was in use: releases before this field
+        # existed reject unknown keys, so a default session stays readable by them.
+        if self.scheduling:
+            data["scheduling"] = self.scheduling
+        return data
 
     def to_json(self, indent: int = 2) -> str:
         """Serialize state to formatted JSON string."""
