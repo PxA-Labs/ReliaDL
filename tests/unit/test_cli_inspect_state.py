@@ -3,6 +3,7 @@ Tests for ``reliadl inspect-state`` against real persisted files.
 """
 
 import json
+import logging
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,9 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from typing import Callable
+
+import structlog
 
 from reliadl.cli import main
 from reliadl.models import (
@@ -47,6 +51,23 @@ def _state(directory: Path) -> DownloadState:
     )
 
 
+def _restore_logging() -> Callable[[], None]:
+    """Capture the logging configuration; the result puts it back."""
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    configured, config = structlog.is_configured(), structlog.get_config()
+
+    def restore() -> None:
+        root.handlers[:] = handlers
+        root.setLevel(level)
+        if configured:
+            structlog.configure(**config)
+        else:
+            structlog.reset_defaults()
+
+    return restore
+
+
 def _snapshot(directory: Path) -> dict:
     """Names, contents and mtimes, so any write at all is detected."""
     return {
@@ -62,6 +83,8 @@ class InspectStateTestCase(unittest.TestCase):
         self.dir = Path(tmp.name)
         self.path = self.dir / "payload.bin.state"
         self.backup = self.dir / "payload.bin.state.bak"
+        # --json configures logging for the whole process.
+        self.addCleanup(_restore_logging())
 
     def save_with_backup(self) -> None:
         manager = StateManager()
@@ -242,6 +265,23 @@ class TestJsonStdout(InspectStateTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["download_id"], "inspect-test")
         self.assertIn("library.noise", result.stderr)
+
+
+class TestLoggingIsRestored(unittest.TestCase):
+    """--json configures logging for the whole process; later tests must not see it."""
+
+    def test_a_json_report_test_leaves_logging_as_it_was(self) -> None:
+        def configuration() -> tuple:
+            root = logging.getLogger()
+            return structlog.is_configured(), structlog.get_config(), list(root.handlers), root.level
+
+        before = configuration()
+        result = unittest.TestResult()
+
+        TestReport("test_json_reports_identity_retries_and_failures").run(result)
+
+        self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+        self.assertEqual(configuration(), before)
 
 
 if __name__ == "__main__":

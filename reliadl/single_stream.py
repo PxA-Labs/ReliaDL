@@ -31,7 +31,7 @@ from reliadl.exceptions import (
     StoragePermissionError,
 )
 from reliadl.hash_verifier import StreamingHashVerifier
-from reliadl.http_errors import http_error, parse_int, transport_error
+from reliadl.http_errors import encoding_refusal, http_error, parse_int, transport_error
 from reliadl.logger import get_logger
 from reliadl.models import DownloadConfig
 from reliadl.settle import settle_in_thread
@@ -103,6 +103,11 @@ class SingleStreamFetch:
         except OSError as err:
             raise _storage_error(err, output) from err
 
+    @property
+    def wrote_part(self) -> bool:
+        """True once the partial file is this transfer's, not an earlier session's."""
+        return self._owns_part
+
     def discard(self) -> None:
         """Remove the partial file, unless it is still that of an earlier session."""
         if not self._owns_part:
@@ -135,18 +140,9 @@ class SingleStreamFetch:
                     is_retryable=False,
                 )
             raise http_error(response, self._url)
-        encoding = response.headers.get("content-encoding", "").strip().lower()
-        if encoding not in ("", "identity"):
-            # Neither saving nor decoding it is safe to do silently: the header is
-            # also sent, wrongly, for files that are themselves archives.
-            raise HTTPError(
-                f"{self._url} was sent with Content-Encoding {encoding!r} although an "
-                "unencoded file was requested; it was not saved because its bytes "
-                "would not be those of the file",
-                status_code=response.status_code,
-                url=self._url,
-                is_retryable=False,
-            )
+        refusal = encoding_refusal(response, self._url)
+        if refusal:
+            raise refusal
         declared = None
         if "transfer-encoding" not in response.headers:  # which overrides any length
             declared = parse_int(response.headers.get("content-length"))

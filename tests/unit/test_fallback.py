@@ -74,6 +74,8 @@ class _PlainServer(ThreadingHTTPServer):
         self.on_head = lambda: None
         self.on_pause = lambda: None
         self.plain_gets = 0
+        self.head_length: Optional[int] = None  # a false Content-Length for HEAD
+        self.on_plain_get = lambda: None
 
     @property
     def url(self) -> str:
@@ -115,7 +117,8 @@ class _PlainHandler(BaseHTTPRequestHandler):
         self.send_response(srv.head_status)
         self._common_headers()
         if srv.framing == "length":
-            self.send_header("Content-Length", str(len(srv.payload)))
+            length = len(srv.payload) if srv.head_length is None else srv.head_length
+            self.send_header("Content-Length", str(length))
         self.end_headers()
 
     def do_GET(self) -> None:
@@ -140,6 +143,7 @@ class _PlainHandler(BaseHTTPRequestHandler):
         cut: Optional[int] = None
         if not requested:
             srv.plain_gets += 1
+            srv.on_plain_get()
             if srv.fail_statuses:
                 self._empty(srv.fail_statuses.pop(0))
                 return
@@ -294,7 +298,7 @@ class TestFallbackSucceeds(_Base):
         self.assert_saved(self.fetch())
 
     def test_rate_limit_applies(self) -> None:
-        # The bucket starts full, so only what exceeds its capacity is delayed.
+        # A session's bucket starts empty, so every byte is paid for.
         engine = self.engine(max_bandwidth_bytes_per_sec=MB)
         started = time.monotonic()
         asyncio.run(engine.download(self.server.url, self.output))
@@ -408,7 +412,8 @@ class TestFallbackFailures(_Base):
         self.output.mkdir()
         with self.assertRaises(StorageError):
             self.fetch()
-        self.assertFalse(self.part.exists())
+        # Only the rename failed, so the finished file is not thrown away.
+        self.assertEqual(self.part.read_bytes(), self.payload)
 
 
 class TestEmptyFile(_Base):
@@ -422,6 +427,13 @@ class TestEmptyFile(_Base):
         self.server.head_status = 405
         self.server.empty_range_status = 416
         self.assert_saved(self.fetch())
+
+
+class TestFalseZeroLength(_Base):
+    def test_ranges_advertised_and_a_zero_length_are_confirmed_by_a_get(self) -> None:
+        self.server.advertise_ranges = True
+        self.server.head_length = 0
+        self.assert_saved(self.fetch())  # this server ignores Range, so one stream
 
 
 class TestCancellation(_Base):
@@ -476,6 +488,43 @@ class TestCancellation(_Base):
             asyncio.run(asyncio.wait_for(self.engine().download(self.server.url, self.output), 0.5))
         self.assertFalse(self.output.exists())
         self.assert_nothing_left()
+
+
+    def _stop_before_the_reply(self) -> str:
+        """Interrupt once the plain GET has arrived and nothing has been answered."""
+
+        async def run() -> None:
+            engine = self.engine()
+            loop = asyncio.get_running_loop()
+
+            def arrived() -> None:
+                loop.call_soon_threadsafe(engine.request_shutdown)
+                self.server.gate.wait(timeout=10)
+
+            self.server.on_plain_get = arrived
+            await asyncio.wait_for(engine.download(self.server.url, self.output), timeout=10)
+
+        with self.assertRaises(DownloadCancelledError) as caught:
+            asyncio.run(run())
+        return str(caught.exception)
+
+    def test_an_earlier_session_that_is_kept_is_not_called_removed(self) -> None:
+        self.part.write_bytes(b"earlier bytes")
+        self.state_path.parent.mkdir()
+        self.state_path.write_text("earlier state")
+
+        message = self._stop_before_the_reply()
+
+        self.assertNotIn("removed", message)
+        self.assertIn("earlier session were kept", message)
+        self.assertEqual(self.part.read_bytes(), b"earlier bytes")
+        self.assertEqual(self.state_path.read_text(), "earlier state")
+
+    def test_stopping_before_anything_was_written_says_so(self) -> None:
+        message = self._stop_before_the_reply()
+        self.assertNotIn("removed", message)
+        self.assertNotIn("kept", message)
+        self.assertIn("nothing was written", message)
 
 
 class TestAdvertisedRangesIgnored(_Base):
@@ -805,6 +854,35 @@ class TestCommandLine(_Base):
             code, out = self.cli()
         self.assertEqual(code, 130)
         self.assertNotIn("reliadl resume", out)
+
+    def test_a_finished_file_that_cannot_be_moved_is_kept(self) -> None:
+        self.output.write_bytes(b"old")
+        part = self.output.resolve().with_name(self.output.name + ".part")
+        real = os.replace
+
+        def replace(source: object, target: object) -> None:
+            if str(target) == str(self.output.resolve()):
+                raise PermissionError(13, "The process cannot access the file")
+            real(source, target)  # type: ignore[arg-type]
+
+        with mock.patch("os.replace", replace):
+            code, out = self.cli()
+
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"It is kept in {part}", out)
+        self.assertIn(f"rename it to {self.output.name}", out)
+        self.assertIn("downloading again would replace it", out)
+        self.assertEqual(part.read_bytes(), self.payload)
+        self.assertEqual(self.output.read_bytes(), b"old")
+
+        # Nothing ties the file to a session, so neither command may treat it as one.
+        for argv in (["status", str(self.output)], ["clean", str(self.output), "--yes"]):
+            text = io.StringIO()
+            with redirect_stdout(text):
+                code = cli.main(argv)
+            self.assertEqual(code, 1, text.getvalue())
+            self.assertIn(f"{part} exists, but no state file ties it", text.getvalue())
+        self.assertEqual(part.read_bytes(), self.payload)
 
     def test_progress_line_with_an_unknown_total(self) -> None:
         self.server.framing = "chunked"

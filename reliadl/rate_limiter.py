@@ -144,6 +144,8 @@ class TokenBucketRateLimiter:
         capacity_bytes: Optional[float] = None,
         clock: Optional[Callable[[], float]] = None,
         sleep: Optional[Callable[[float], Awaitable[None]]] = None,
+        *,
+        start_full: bool = True,
     ) -> None:
         self._rate = _validate_rate(rate_bps, "rate_bps")
 
@@ -170,10 +172,10 @@ class TokenBucketRateLimiter:
 
         self._clock = clock if clock is not None else time.monotonic
         self._sleep = sleep if sleep is not None else asyncio.sleep
-        # Start full: a transfer beginning against an empty bucket would wait
-        # for its first byte, which measures nothing useful and looks like a
-        # stall to whoever started it.
-        self._tokens = capacity
+        # Full by default: a caller beginning against an empty bucket waits for
+        # its first byte. A download starts empty (``start_full=False``), or a
+        # short one would run well above its limit.
+        self._tokens = capacity if start_full else 0.0
         self._updated_at = self._clock()
         self._lock = threading.Lock()
         self._granted_bytes = 0

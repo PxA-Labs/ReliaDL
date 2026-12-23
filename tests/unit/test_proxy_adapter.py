@@ -371,6 +371,16 @@ class TestHttpConnectTunnel(unittest.TestCase):
                         proxy.config(ProxyType.HTTP), "example.com", 443
                     )
 
+    def test_a_malformed_reply_closes_the_socket(self) -> None:
+        for status in (b"NOT A STATUS LINE\r\n\r\n", b"HTTP/1.1 notanumber\r\n\r\n"):
+            with self.subTest(status=status), MockProxy(http_handler(status=status)) as proxy:
+                config = proxy.config(ProxyType.HTTP)
+                connection = socket.create_connection(config.address, timeout=5)
+                self.addCleanup(connection.close)
+                with self.assertRaises(ProxyConnectionError):
+                    open_http_connect_tunnel(config, "example.com", 443, sock=connection)
+                self.assertEqual(connection.fileno(), -1, "the socket was left open")
+
     def test_combined_response_and_payload_does_not_lose_tunnel_bytes(self) -> None:
         """
         The framing bug this module exists to avoid.

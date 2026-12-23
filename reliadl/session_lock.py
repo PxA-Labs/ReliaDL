@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import AsyncIterator, Generator, Iterator, Optional
 
 from reliadl.exceptions import StorageError, TargetBusyError
+from reliadl.fs import is_dir, stat_if_present
 from reliadl.logger import get_logger
 
 if sys.platform == "win32":
@@ -90,6 +91,17 @@ def _busy(target: Path) -> TargetBusyError:
 
 def _not_regular(path: Path) -> StorageError:
     return StorageError(f"{path} is not a regular file; remove it", path=str(path))
+
+
+def blocked_directory(directory: Path) -> Optional[StorageError]:
+    """The error if the state directory's name is taken, or leads somewhere we may not look."""
+    try:
+        # lstat first: a dangling link is in the way, though nothing is behind it.
+        if stat_if_present(directory, follow_symlinks=False) is None or is_dir(directory):
+            return None
+    except StorageError as err:
+        return StorageError(f"Cannot open {directory}: {err.__cause__}", path=str(directory), cause=err)
+    return StorageError(f"{directory} is not a directory; remove it", path=str(directory))
 
 
 def _open(path: Path) -> tuple[int, bool]:
@@ -228,8 +240,9 @@ class _Claim:
         path = self.lock.path
         if last is None:  # replaced every time: others are busy with this target
             raise _busy(self.target)
-        if os.path.lexists(path.parent) and not path.parent.is_dir():  # or a dangling link
-            raise StorageError(f"{path.parent} is not a directory; remove it", path=str(path.parent))
+        blocked = blocked_directory(path.parent)
+        if blocked:
+            raise blocked
         if last.errno in _UNWRITABLE and _certainly_missing(path):
             _unlocked("session_lock.unavailable", path, last)
             return

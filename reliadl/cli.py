@@ -36,6 +36,7 @@ from reliadl.exceptions import (
     StateNotFoundError,
     StorageError,
 )
+from reliadl.fs import is_file
 from reliadl.hash_verifier import StreamingHashVerifier, compute_file_hash, constant_time_compare
 from reliadl.logger import configure_logger, get_logger
 from reliadl.manifest import (
@@ -58,6 +59,7 @@ from reliadl.models import DownloadConfig, DownloadResult
 from reliadl.progress_display import ProgressDisplay, create_progress_display
 from reliadl.scheduling import SchedulingPolicy, alternative_mirrors
 from reliadl.session_commands import MALFORMED, load_state_readonly, run_clean, run_status, state_report
+from reliadl.session_lock import blocked_directory
 
 logger = get_logger("reliadl.cli")
 
@@ -253,7 +255,14 @@ def run_inspect_state(args: argparse.Namespace) -> int:
         target_path.suffix.lower() == ".cgmanifest" or "manifest" in name
     )
     backup_path = target_path.with_name(f"{target_path.name}.bak")
-    if not target_path.exists() and (is_manifest or not backup_path.is_file()):
+    try:
+        missing = not is_file(target_path) and (is_manifest or not is_file(backup_path))
+    except StorageError as err:
+        return fail(err.message)
+    if missing:
+        blocked = blocked_directory(target_path.parent)
+        if blocked:
+            return fail(blocked.message)
         return fail(f"Specified state file or manifest does not exist: {target_path}")
 
     # Inspect Manifest (.cgmanifest / .json)
@@ -843,9 +852,17 @@ def _run_engine_session(
                 # Windows event loops have no signal handlers; Ctrl+C there
                 # cancels the session task, which checkpoints the same way.
                 pass
+
+        async def keep_display_current() -> None:
+            while True:
+                await asyncio.sleep(0.5)
+                display.tick()
+
+        ticker = asyncio.create_task(keep_display_current())
         try:
             return await session()
         finally:
+            ticker.cancel()
             for sig in installed:
                 loop.remove_signal_handler(sig)
 
@@ -860,8 +877,15 @@ def _run_engine_session(
         policy = engine.scheduling_policy
         if policy is not None and policy.single_stream:
             print("\n[INFO] Download interrupted; a single-stream download cannot be resumed.")
-        else:
+        elif engine.save_failure:
+            print(f"\n[ERROR] Download interrupted, and its state could not be saved: {engine.save_failure.message}")
+            if engine.state_saved:
+                print("[INFO] 'reliadl resume' continues from the last state that was saved.")
+            return 1
+        elif engine.state_saved:
             print("\n[INFO] Download interrupted; state saved for 'reliadl resume'.")
+        else:
+            print("\n[INFO] Download interrupted before this run had saved any state.")
         return 130
     except ReliaDLError as err:
         print(f"\n[ERROR] {err.message}")
@@ -911,8 +935,14 @@ def run_download(args: argparse.Namespace) -> int:
 def run_resume(args: argparse.Namespace) -> int:
     """Resume an interrupted download from state file."""
     state_file = Path(args.state_file)
-    if not state_file.exists():
-        print(f"[ERROR] State file not found: {state_file}")
+    try:
+        found = is_file(state_file)
+    except StorageError as err:
+        print(f"[ERROR] {err.message}")
+        return 1
+    if not found:
+        blocked = blocked_directory(state_file.parent)
+        print(f"[ERROR] {blocked.message if blocked else f'State file not found: {state_file}'}")
         return 1
     print(f"[INFO] Resuming transfer session from state file: {state_file}")
 

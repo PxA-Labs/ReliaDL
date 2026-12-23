@@ -20,9 +20,10 @@ from typing import Any, Optional
 from reliadl.config import format_size
 from reliadl.download_engine import PART_SUFFIX
 from reliadl.exceptions import ReliaDLError, StateCorruptedError, StateNotFoundError, TargetBusyError
+from reliadl.fs import is_dir, is_file
 from reliadl.logger import redact_credentials
 from reliadl.models import DownloadState
-from reliadl.session_lock import lock_target
+from reliadl.session_lock import blocked_directory, lock_target
 from reliadl.state_manager import StateManager
 
 # What a damaged or foreign file raises while being parsed or summarised.
@@ -111,9 +112,13 @@ def _summary(state_path: Path) -> dict[str, Any]:
 
 def _status_of_target(target: Path, manager: StateManager) -> int:
     paths = session_paths(target, manager)
-    if not paths.state.is_file() and not paths.backup.is_file():
+    blocked = blocked_directory(paths.state.parent)
+    if blocked:
+        print(f"[ERROR] {blocked.message}")
+        return 1
+    if not is_file(paths.state) and not is_file(paths.backup):
         print(f"No saved session for {paths.target}")
-        if paths.part.is_file():
+        if is_file(paths.part):
             print(f"{paths.part} exists, but no state file ties it to a session.")
         return 1
     try:
@@ -140,9 +145,20 @@ def _status_of_target(target: Path, manager: StateManager) -> int:
 
 def _status_of_directory(directory: Path, manager: StateManager) -> int:
     state_dir = directory.resolve() / manager.default_state_dir
-    names: set[str] = set()
-    for pattern in ("*.state", "*.state.bak"):
-        names.update(path.name.removesuffix(".bak") for path in state_dir.glob(pattern))
+    blocked = blocked_directory(state_dir)
+    if blocked:
+        print(f"[ERROR] {blocked.message}")
+        return 1
+    # scandir, because glob finds nothing in a directory that may not be read.
+    try:
+        with os.scandir(state_dir) as entries:
+            names = {
+                entry.name.removesuffix(".bak")
+                for entry in entries
+                if entry.name.endswith((".state", ".state.bak"))
+            }
+    except (FileNotFoundError, NotADirectoryError):
+        names = set()
     if not names:
         print(f"No saved sessions in {directory.resolve()}")
         return 0
@@ -168,10 +184,10 @@ def run_status(args: argparse.Namespace) -> int:
     path = Path(args.path)
     manager = StateManager()
     try:
-        if path.is_dir():
+        if is_dir(path):
             return _status_of_directory(path, manager)
         return _status_of_target(path, manager)
-    except OSError as err:
+    except (ReliaDLError, OSError) as err:
         print(f"[ERROR] {err}")
         return 1
 
@@ -319,6 +335,9 @@ def clean_session(target: Path, *, remove: bool, manager: Optional[StateManager]
         paths = session_paths(target, manager)
         if paths.state.parent.is_symlink():
             raise _Refused(f"the state directory {paths.state.parent} is a symlink")
+        blocked = blocked_directory(paths.state.parent)
+        if blocked:
+            raise _Refused(blocked.message)
         _present(paths)  # odd files are reported before anything is created to lock
         return _clean_locked(paths, remove=remove)
     except TargetBusyError:

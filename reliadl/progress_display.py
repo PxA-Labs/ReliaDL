@@ -15,6 +15,7 @@ import logging
 import os
 import sys
 import time
+from dataclasses import replace
 from functools import partial
 from typing import IO, Any, Callable, Mapping, Optional
 
@@ -27,6 +28,8 @@ Clock = Callable[[], float]
 
 _PLAIN_INTERVAL = 5.0
 _LIVE_INTERVAL = 0.1
+# Longer than the gaps of a slow but moving transfer between two reports.
+_STALL_SECONDS = 3.0
 _MATRIX_MAX_COLUMNS = 64
 _MATRIX_ROWS = 4
 # Which status a cell shows when it stands for several chunks: a failure must not
@@ -100,6 +103,9 @@ class ProgressDisplay:
             self._drawn_at = now
             self._safely(self._draw)
 
+    def tick(self) -> None:
+        """Called between reports; only a display that stays on screen needs it."""
+
     def close(self) -> None:
         """Show the last report if it has not been drawn, and release the terminal."""
         if self._report is not None and self._report is not self._drawn:
@@ -158,11 +164,37 @@ class LiveProgress(ProgressDisplay):
         self._live: Any = None
         self._console: Any = None
         self._restore: list[Callable[[], Any]] = []
+        self._received: Optional[int] = None
+        self._received_at = 0.0
+        self._shown_stalled = False
+
+    def update(self, report: ProgressReport) -> None:
+        if report.downloaded_bytes != self._received:
+            self._received = report.downloaded_bytes
+            self._received_at = self._clock()
+        super().update(report)
+
+    def tick(self) -> None:
+        """
+        Redraw if the transfer has stalled since the last drawing.
+
+        Reports are driven by arriving data, so a stall sends none and the last
+        speed and ETA would stay on screen. Call this now and then.
+        """
+        if self._live is not None and not self._shown_stalled and self._stalled():
+            self._safely(self._draw)
+
+    def _stalled(self) -> bool:
+        report = self._report
+        if report is None or report.downloaded_bytes == report.total_bytes:
+            return False
+        return self._clock() - self._received_at >= _STALL_SECONDS
 
     def _draw(self) -> None:
         if self._live is None:
             self._start()
         self._drawn = self._report
+        self._shown_stalled = self._stalled()
         self._live.refresh()
 
     def _start(self) -> None:
@@ -215,7 +247,9 @@ class LiveProgress(ProgressDisplay):
         for handler in logging.getLogger().handlers:
             if isinstance(handler, logging.StreamHandler) and handler.stream in proxies:
                 original = handler.setStream(proxies[handler.stream])
-                self._restore.append(partial(handler.setStream, original))
+                # Not setStream: it flushes first, and a failing flush would
+                # leave the handler on the proxy.
+                self._restore.append(partial(setattr, handler, "stream", original))
 
         # structlog's default logger prints to the stdout it saw at import time.
         configured = structlog.is_configured()
@@ -240,7 +274,11 @@ class LiveProgress(ProgressDisplay):
         if report.total_bytes is not None:
             bar = ProgressBar(total=report.total_bytes or 1, completed=report.downloaded_bytes)
             parts.append(Padding(bar, 0))  # a bare bar does not end its line
-        parts.append(Text("  ".join([*_describe(report), f"workers {report.active_workers}"])))
+        fields = [f"workers {report.active_workers}"]
+        if self._stalled():
+            report = replace(report, current_speed_bps=0.0, estimated_remaining_seconds=None)
+            fields.append("stalled")
+        parts.append(Text("  ".join([*_describe(report), *fields])))
         if report.total_bytes is not None and report.total_chunks > 1 and report.chunk_map:
             columns = max(8, min(_MATRIX_MAX_COLUMNS, self._console.width - 1))
             rows, per_cell = chunk_matrix(report.chunk_map, width=columns, max_rows=_MATRIX_ROWS)
@@ -266,13 +304,17 @@ class LiveProgress(ProgressDisplay):
         return _GLYPHS
 
     def _release(self) -> None:
-        try:
-            while self._restore:
-                self._restore.pop()()
-        finally:
-            if self._live is not None:
-                live, self._live = self._live, None
-                live.stop()
+        # Every step is tried: one broken stream must not leave the others redirected.
+        steps = [*reversed(self._restore)]
+        self._restore = []
+        if self._live is not None:
+            live, self._live = self._live, None
+            steps.append(live.stop)
+        for step in steps:
+            try:
+                step()
+            except Exception as err:
+                logging.getLogger("reliadl.progress").debug("progress display cleanup: %s", err)
 
 
 def create_progress_display(

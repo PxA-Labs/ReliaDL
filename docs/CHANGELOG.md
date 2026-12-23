@@ -19,6 +19,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **cli**: Make sub-block localization reachable from the command line
 
 ### Bug Fixes
+- **state**: Recovery from a damaged state file no longer overwrites the good backup, and continues even if the repair cannot be written
+- **state**: Deeply nested or non-finite state files are reported as corrupt instead of crashing
+- **engine**: A false `Content-Length: 0` from `HEAD` no longer produces an empty file, and encoded range replies are refused
+- **engine**: A failed `fsync` at teardown is logged, keeps the original error, and no longer lets the state claim unsynced chunks
+- **engine**: Redirect loops are not retried, and an interrupted single stream no longer claims to have removed files it kept
+- **cli**: The live display marks a stalled transfer, restores every redirected stream, and names a file that blocks `.ReliaDL`
+- **engine**: `--limit-rate` now holds over a whole download: the bucket starts empty instead of with one second of allowance
+- **state**: A checkpoint claims only chunks written before its `fsync`, and the in-place write fallback no longer risks the last good copy
+- **engine**: A failed state save while stopping no longer replaces the original error or cancellation
+- **cli**: A state file or `.ReliaDL` that may not be opened is reported as an error instead of a traceback
+- **proxy**: A malformed reply to `CONNECT` no longer leaks the socket
+- **engine**: A finished download that cannot be hashed or renamed into place is kept, with a normal error instead of a traceback or deletion
+- **state**: A damaged `scheduling` record in a state file falls back to the backup
+- **cli**: Ctrl+C no longer reports the state as saved when saving it failed
+- **state**: A state file of the wrong shape (a renamed key, `[]`, `null`) now falls back to the backup instead of raising a traceback
+- **state**: The backup and its directory entry are synced before the in-place write fallback truncates the state file
+- **state**: A file or directory that may not be looked at is no longer treated as missing on Python 3.14 and later
+- **engine**: Worker errors and failed saves are logged instead of being replaced or dropped, and the partial file is closed when a session fails before fetching
 - **packaging**: Sync Dockerfile, reliadl.spec, and mkdocs.yml with master and reliadl package structure
 - **ci**: Resolve template variables for nFPM in packages.yml
 - **packaging**: Remove Markdown changelog parsing from nFPM spec and bundle as doc
