@@ -81,6 +81,7 @@ from reliadl.settle import settle, settle_in_thread
 from reliadl.single_stream import SingleStreamFetch
 from reliadl.sparse_writer import SparseFileWriter
 from reliadl.state_manager import StateManager
+from reliadl.telemetry.tracing import NO_SPAN, Span, host_of, session_span
 
 logger = get_logger("reliadl.download_engine")
 
@@ -218,6 +219,9 @@ class DownloadEngine:
     from a signal handler on the engine's event loop to stop the session
     cleanly; the awaiting ``download``/``resume`` call then raises
     ``DownloadCancelledError`` after the state file has been written.
+
+    Sessions are traced when ``tracer`` or ``tracer_provider`` is given, or an
+    OTLP endpoint is set in the environment; see ``reliadl.telemetry.tracing``.
     """
 
     def __init__(
@@ -228,6 +232,8 @@ class DownloadEngine:
         progress_callback: Optional[ProgressCallback] = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         policy_callback: Optional[Callable[[SchedulingPolicy], None]] = None,
+        tracer: Any = None,
+        tracer_provider: Any = None,
     ) -> None:
         self._config = config if config is not None else DownloadConfig()
         self._state_manager = state_manager if state_manager is not None else StateManager(
@@ -236,6 +242,9 @@ class DownloadEngine:
         self._progress_callback = progress_callback
         self._transport = transport
         self._policy_callback = policy_callback
+        self._tracer = tracer
+        self._tracer_provider = tracer_provider
+        self._span = NO_SPAN  # the current session's
         # What the current (or last) session actually does; None before the first.
         self.scheduling_policy: Optional[SchedulingPolicy] = None
         self._shutdown = asyncio.Event()
@@ -300,8 +309,32 @@ class DownloadEngine:
             TargetBusyError: another session is working on ``output_path``.
         """
         output = Path(output_path).resolve()
-        async with lock_target_async(output):
-            return await self._download(url, output, expected_hash)
+
+        async def session() -> DownloadResult:
+            async with lock_target_async(output):
+                return await self._download(url, output, expected_hash)
+
+        return await self._traced({"server.address": host_of(url), "reliadl.download.resumed": False}, session)
+
+    async def _traced(
+        self, attributes: dict[str, Any], session: Callable[[], Coroutine[Any, Any, DownloadResult]]
+    ) -> DownloadResult:
+        async with session_span(attributes, tracer=self._tracer, tracer_provider=self._tracer_provider) as span:
+            self._span = span
+            try:
+                result = await session()
+            except FileHashMismatchError:
+                span.set({"reliadl.file.hash_verification": "failed"})
+                raise
+            finally:
+                self._span = NO_SPAN
+            span.set(
+                {
+                    "reliadl.file.size": result.file_size,
+                    "reliadl.file.hash_verification": "passed" if result.is_verified else "not_checked",
+                }
+            )
+            return result
 
     async def _download(self, url: str, output: Path, expected_hash: Optional[str]) -> DownloadResult:
         part_path = output.with_name(output.name + PART_SUFFIX)
@@ -409,6 +442,7 @@ class DownloadEngine:
         self._download_id = uuid.uuid4().hex
         self._stream_status = ChunkStatus.IN_PROGRESS
         self._announce_policy()
+        self._span.set({"reliadl.download.id": self._download_id, "reliadl.download.mode": "single-stream"})
 
         def opened(total: Optional[int]) -> None:
             self._total_bytes = total
@@ -435,7 +469,7 @@ class DownloadEngine:
         )
         self._active_workers = 1
         try:
-            await self._until_shutdown(fetch.run())
+            await self._until_shutdown(self._run_stream(fetch))
             for algorithm, digest, source in required:
                 if not constant_time_compare(fetch.digests[algorithm], digest):
                     cut = "" if fetch.total is not None else (
@@ -497,6 +531,11 @@ class DownloadEngine:
             completeness_confirmed=confirmed,
         )
 
+    async def _run_stream(self, fetch: SingleStreamFetch) -> None:
+        with self._span.child("download.worker", {"reliadl.worker.index": 0}) as span:
+            fetch.span = span
+            await fetch.run()
+
     def _stream_interrupted(self, fetch: SingleStreamFetch, output: Path) -> str:
         """What an interrupted single stream left behind, which depends on how far it got."""
         start_over = (
@@ -544,6 +583,9 @@ class DownloadEngine:
             TargetBusyError: another session is working on the same output.
         """
         path = Path(state_path).resolve()
+        return await self._traced({"reliadl.download.resumed": True}, lambda: self._locked_resume(path))
+
+    async def _locked_resume(self, path: Path) -> DownloadResult:
         # Read without repairing anything until the target is this session's.
         target = Path(self._state_manager.load_readonly(path)[0].target_path)
         async with lock_target_async(target):
@@ -551,6 +593,7 @@ class DownloadEngine:
 
     async def _resume(self, path: Path) -> DownloadResult:
         state = self._state_manager.load(path)
+        self._span.set({"server.address": host_of(state.url)})
         self._shutdown.clear()
         part_path = Path(state.output_path or state.target_path + PART_SUFFIX)
 
@@ -839,6 +882,13 @@ class DownloadEngine:
             pass
 
         self._announce_policy()
+        self._span.set(
+            {
+                "reliadl.download.id": state.download_id,
+                "reliadl.download.mode": "parallel",
+                "reliadl.file.size": state.file_size,
+            }
+        )
         self._save_state(state, state_path)
         worker_count = min(self._config.max_parallel_workers, max(1, queue.qsize()))
         logger.info(
@@ -851,8 +901,8 @@ class DownloadEngine:
         )
 
         workers = [
-            asyncio.create_task(self._worker(client, info, queue, state, state_path, writer))
-            for _ in range(worker_count if queue.qsize() else 0)
+            asyncio.create_task(self._worker(number, client, info, queue, state, state_path, writer))
+            for number in range(worker_count if queue.qsize() else 0)
         ]
         shutdown_waiter = asyncio.create_task(self._shutdown.wait())
         try:
@@ -901,6 +951,7 @@ class DownloadEngine:
 
     async def _worker(
         self,
+        number: int,
         client: httpx.AsyncClient,
         info: RemoteFileInfo,
         queue: asyncio.Queue[ChunkState],
@@ -908,24 +959,29 @@ class DownloadEngine:
         state_path: Path,
         writer: SparseFileWriter,
     ) -> None:
-        while not self._shutdown.is_set():
-            try:
-                chunk = queue.get_nowait()
-            except asyncio.QueueEmpty:
-                # With adaptive sizing the file is partitioned lazily, so an
-                # empty queue means "nothing planned yet", not "nothing left".
-                if self._refill_queue(queue, state):
-                    continue
-                return
-            self._active_workers += 1
-            try:
-                await self._download_chunk_with_retries(client, info, chunk, state.hash_algorithm, writer)
-            finally:
-                self._active_workers -= 1
-            # The state file may only claim bytes that are durable on disk, so a
-            # checkpoint always fsyncs before it saves. See _maybe_checkpoint for
-            # why this does not happen on every chunk.
-            await self._maybe_checkpoint(state, state_path, writer)
+        with self._span.child("download.worker", {"reliadl.worker.index": number}) as span:
+            while not self._shutdown.is_set():
+                try:
+                    chunk = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    # With adaptive sizing the file is partitioned lazily, so an
+                    # empty queue means "nothing planned yet", not "nothing left".
+                    if self._refill_queue(queue, state):
+                        continue
+                    return
+                self._active_workers += 1
+                try:
+                    await self._download_chunk_with_retries(
+                        client, info, chunk, state.hash_algorithm, writer, span
+                    )
+                finally:
+                    self._active_workers -= 1
+                # The state file may only claim bytes that are durable on disk, so a
+                # checkpoint always fsyncs before it saves. See _maybe_checkpoint for
+                # why this does not happen on every chunk.
+                await self._maybe_checkpoint(state, state_path, writer)
+            if not _is_complete(state):
+                span.cancel()
 
     async def _download_chunk_with_retries(
         self,
@@ -934,6 +990,7 @@ class DownloadEngine:
         chunk: ChunkState,
         algorithm: str,
         writer: SparseFileWriter,
+        worker_span: Span,
     ) -> None:
         max_attempts = max(1, self._config.max_retries_per_chunk)
         scheduler = self._scheduler
@@ -944,10 +1001,22 @@ class DownloadEngine:
             # demotion, this only avoids wasting the very next attempt.
             selection = await self._select_mirror(exclude=self._failed_mirrors.get(chunk.index, ()))
             started = time.monotonic()
+            url = selection.url if selection else info.url
+            attributes = {
+                "reliadl.chunk.index": chunk.index,
+                "reliadl.chunk.byte_range": f"{chunk.start_byte}-{chunk.end_byte}",
+                "reliadl.chunk.attempt": chunk.retries + 1,
+                "server.address": host_of(url),
+            }
             try:
-                digest = await self._fetch_chunk(
-                    client, info, chunk, algorithm, writer, url=selection.url if selection else None
-                )
+                with worker_span.child("download.chunk", attributes) as span:
+                    try:
+                        digest = await self._fetch_chunk(client, info, chunk, algorithm, writer, url=url, span=span)
+                    except (ChunkHashMismatchError, SubBlockCorruptedError):
+                        span.set({"reliadl.chunk.hash_verification": "failed"})
+                        raise
+                    verification = "passed" if chunk.expected_hash else "not_checked"
+                    span.set({"reliadl.chunk.hash_verification": verification})
             except ReliaDLError as err:
                 elapsed = time.monotonic() - started
                 self._in_flight.pop(chunk.index, None)
@@ -1067,6 +1136,7 @@ class DownloadEngine:
         algorithm: str,
         writer: SparseFileWriter,
         url: Optional[str] = None,
+        span: Span = NO_SPAN,
     ) -> str:
         # The mirror router may send this request somewhere other than the origin
         # the session was opened against; everything else about the request,
@@ -1089,6 +1159,7 @@ class DownloadEngine:
         validator = self._build_validator(chunk, resume_at)
         try:
             async with client.stream("GET", target_url, headers=headers) as response:
+                span.set({"http.response.status_code": response.status_code})
                 if response.status_code == 200:
                     # A 200 to a ranged request means the server ignored the
                     # range, or If-Range failed because the file changed. A
@@ -1171,15 +1242,13 @@ class DownloadEngine:
                             # otherwise the retry would resume from an offset whose
                             # bytes were never written and fail the re-digest.
                             buffer.append(data)
-                            await asyncio.to_thread(
-                                writer.write_at, buffer_start, b"".join(buffer)
-                            )
+                            await self._write(span, writer, buffer_start, b"".join(buffer))
                             raise
                     buffer.append(data)
                     buffered += len(data)
                     offset += len(data)
                     if buffered >= flush_threshold:
-                        await asyncio.to_thread(writer.write_at, buffer_start, b"".join(buffer))
+                        await self._write(span, writer, buffer_start, b"".join(buffer))
                         buffer.clear()
                         buffer_start = offset
                         buffered = 0
@@ -1187,7 +1256,7 @@ class DownloadEngine:
                     self._emit_progress()
 
                 if buffered:
-                    await asyncio.to_thread(writer.write_at, buffer_start, b"".join(buffer))
+                    await self._write(span, writer, buffer_start, b"".join(buffer))
         except httpx.HTTPError as err:
             raise transport_error(err, target_url) from err
 
@@ -1222,6 +1291,13 @@ class DownloadEngine:
                 end_byte=chunk.end_byte,
             )
         return digest
+
+    @staticmethod
+    async def _write(span: Span, writer: SparseFileWriter, offset: int, data: bytes) -> None:
+        """Write in a thread, under a span that includes the wait for one."""
+        attributes = {"reliadl.write.offset": offset, "reliadl.write.bytes": len(data)}
+        with span.child("storage.write", attributes):
+            await asyncio.to_thread(writer.write_at, offset, data)
 
     def _build_validator(
         self, chunk: ChunkState, resume_at: int

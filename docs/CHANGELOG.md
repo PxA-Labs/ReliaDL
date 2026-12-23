@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Features
+- **telemetry**: OpenTelemetry tracing of downloads with the `otel` extra, turned on by the standard OTLP endpoint variables or by passing a tracer to `DownloadEngine`
 - **ci**: Upgrade Conventional Commit changelog generator and add auto release log workflow ([#110](https://github.com/PxA-Labs/ReliaDL/pull/110))
 - **dist**: System package manager distribution (Homebrew, WinGet, Scoop, DEB, RPM)
 - Sub-block Merkle localization on the download path
