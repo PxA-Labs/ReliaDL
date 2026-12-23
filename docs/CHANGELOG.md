@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **engine**: A failed `fsync` at teardown is logged, keeps the original error, and no longer lets the state claim unsynced chunks
 - **engine**: Redirect loops are not retried, and an interrupted single stream no longer claims to have removed files it kept
 - **cli**: The live display marks a stalled transfer, restores every redirected stream, and names a file that blocks `.ReliaDL`
+- **engine**: `--limit-rate` now holds over a whole download: the bucket starts empty instead of with one second of allowance
+- **state**: A checkpoint claims only chunks written before its `fsync`, and the in-place write fallback no longer risks the last good copy
+- **engine**: A failed state save while stopping no longer replaces the original error or cancellation
+- **cli**: A state file or `.ReliaDL` that may not be opened is reported as an error instead of a traceback
+- **proxy**: A malformed reply to `CONNECT` no longer leaks the socket
 - **packaging**: Sync Dockerfile, reliadl.spec, and mkdocs.yml with master and reliadl package structure
 - **ci**: Resolve template variables for nFPM in packages.yml
 - **packaging**: Remove Markdown changelog parsing from nFPM spec and bundle as doc
