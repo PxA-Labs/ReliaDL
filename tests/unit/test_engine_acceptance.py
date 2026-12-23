@@ -12,6 +12,7 @@ import hashlib
 import signal
 import time
 import unittest
+from typing import Any
 from unittest import mock
 
 from reliadl.download_engine import DownloadEngine
@@ -31,22 +32,33 @@ class TestRateLimit(DownloadEngineTestBase):
     async def test_the_whole_transfer_is_within_three_percent_of_the_limit(self) -> None:
         limit = MB
         engine = DownloadEngine(_config(max_bandwidth_bytes_per_sec=limit))
+        filling: list[float] = []  # when each bucket started to fill
         admitted: list[float] = []
-        acquire = TokenBucketRateLimiter.acquire
+        create, acquire = TokenBucketRateLimiter.__init__, TokenBucketRateLimiter.acquire
+
+        def created(limiter: TokenBucketRateLimiter, *args: Any, **kwargs: Any) -> None:
+            create(limiter, *args, **kwargs)
+            filling.append(time.monotonic())
 
         async def timed(limiter: TokenBucketRateLimiter, amount: int) -> float:
             waited = await acquire(limiter, amount)
             admitted.append(time.monotonic())
             return waited
 
-        started = time.monotonic()
-        with mock.patch.object(TokenBucketRateLimiter, "acquire", timed):
-            await engine.download(self.server.url, self.output)
+        with mock.patch.object(TokenBucketRateLimiter, "__init__", created):
+            with mock.patch.object(TokenBucketRateLimiter, "acquire", timed):
+                called = time.monotonic()
+                await engine.download(self.server.url, self.output)
 
         self.assertEqual(self.output.read_bytes(), self.payload)
         # Up to the last byte let through: the fsync, hash and saves that follow
         # take as long as the disk does, and are no part of the rate.
-        seconds = max(admitted) - started
+        last = max(admitted)
+        # Never too fast, counted from the call, which is what a user sees.
+        self.assertLessEqual(self.payload_size / (last - called), 1.03 * limit)
+        # On pace from when the bucket started to fill. Building the client and
+        # probing come first, and take a tenth of a second on some machines.
+        seconds = last - filling[-1]
         self.assertAlmostEqual(
             self.payload_size / seconds, limit, delta=0.03 * limit, msg=f"{seconds:.3f}s"
         )
