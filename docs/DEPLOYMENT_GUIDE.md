@@ -202,9 +202,9 @@ ReliaDL emits structured JSON logs that integrate with any log aggregation syste
 ### 4.2 Metrics for Dashboards
 
 [OBSERVABILITY.md](OBSERVABILITY.md) section 2.1 is the single source of truth
-for metric names and carries the current wiring status. In summary: six metrics
-are registered, all under the legacy `chunkguard_` namespace, all unlabelled,
-and the engine does not yet increment any of them — a scrape returns zeros.
+for metric names. In summary: six metrics are registered, all under the legacy
+`chunkguard_` namespace, all unlabelled. They are served while a download started
+with `--metrics-port` runs.
 
 | Metric | Type |
 |---|---|

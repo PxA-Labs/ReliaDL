@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import http.client
 import json
@@ -60,6 +61,7 @@ from reliadl.progress_display import ProgressDisplay, create_progress_display
 from reliadl.scheduling import SchedulingPolicy, alternative_mirrors
 from reliadl.session_commands import MALFORMED, load_state_readonly, run_clean, run_status, state_report
 from reliadl.session_lock import blocked_directory
+from reliadl.telemetry import DownloadMetrics, MetricsServer
 
 logger = get_logger("reliadl.cli")
 
@@ -834,6 +836,24 @@ def _print_policy(policy: SchedulingPolicy) -> None:
         print(f"[WARN] {warning}")
 
 
+def _metrics_server(
+    port: Optional[int],
+) -> tuple[Optional[DownloadMetrics], contextlib.AbstractContextManager[Any]]:
+    """
+    Metrics for one download, and the server to close when the command ends.
+
+    Bound here, so that a port that cannot be had stops the command before
+    anything is downloaded.
+    """
+    if port is None:
+        return None, contextlib.nullcontext()
+    metrics = DownloadMetrics()
+    server = MetricsServer(metrics.registry, port=port).start()
+    # Flushed: whoever asked for port 0 is waiting to read which one it got.
+    print(f"[INFO] Metrics: {server.url}", flush=True)
+    return metrics, server
+
+
 def _run_engine_session(
     engine: DownloadEngine,
     session: Callable[[], Awaitable[DownloadResult]],
@@ -925,11 +945,19 @@ def run_download(args: argparse.Namespace) -> int:
         print(f"[ERROR] {conflict}")
         return 1
 
-    display = create_progress_display()
-    engine = DownloadEngine(config, progress_callback=display.update, policy_callback=_print_policy)
-    return _run_engine_session(
-        engine, lambda: engine.download(url, output, expected_hash=args.expected_hash), display
-    )
+    try:
+        metrics, server = _metrics_server(args.metrics_port)
+    except ReliaDLError as err:
+        print(f"[ERROR] {err.message}")
+        return 1
+    with server:
+        display = create_progress_display()
+        engine = DownloadEngine(
+            config, progress_callback=display.update, policy_callback=_print_policy, metrics=metrics
+        )
+        return _run_engine_session(
+            engine, lambda: engine.download(url, output, expected_hash=args.expected_hash), display
+        )
 
 
 def run_resume(args: argparse.Namespace) -> int:
@@ -957,9 +985,15 @@ def run_resume(args: argparse.Namespace) -> int:
         if args.chunk_size is not None and (policy.layout_final or not policy.adaptive_chunks):
             print("[WARN] --chunk-size has no effect: the chunk layout in the state file is kept.")
 
-    display = create_progress_display()
-    engine = DownloadEngine(config, progress_callback=display.update, policy_callback=report)
-    return _run_engine_session(engine, lambda: engine.resume(state_file), display)
+    try:
+        metrics, server = _metrics_server(args.metrics_port)
+    except ReliaDLError as err:
+        print(f"[ERROR] {err.message}")
+        return 1
+    with server:
+        display = create_progress_display()
+        engine = DownloadEngine(config, progress_callback=display.update, policy_callback=report, metrics=metrics)
+        return _run_engine_session(engine, lambda: engine.resume(state_file), display)
 
 
 def run_verify(args: argparse.Namespace) -> int:
@@ -1011,6 +1045,11 @@ def _add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--chunk-size", help="Chunk size, e.g. 8MB (1MB-256MB)")
     parser.add_argument("--limit-rate", help="Bandwidth cap per second, e.g. 10MB (0 = unlimited)")
     parser.add_argument("--config", help="Path to a ReliaDL YAML configuration file")
+    parser.add_argument(
+        "--metrics-port",
+        type=int,
+        help="Serve Prometheus metrics on 127.0.0.1 at this port while downloading (0 picks a free port)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:

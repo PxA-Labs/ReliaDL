@@ -52,12 +52,18 @@ import re
 import threading
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar, cast
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar, cast
 
 from reliadl.exceptions import ConfigurationError
+from reliadl.logger import get_logger
+
+logger = get_logger("reliadl.telemetry.metrics")
 
 # Content type a Prometheus scraper expects for the text exposition format.
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+
+# Served instead to a scraper whose Accept header asks for it.
+OPENMETRICS_CONTENT_TYPE = "application/openmetrics-text; version=1.0.0; charset=utf-8"
 
 # Path the registry is exposed on.
 METRICS_PATH = "/metrics"
@@ -175,13 +181,14 @@ class Sample:
     labels: Tuple[Tuple[str, str], ...]
     value: float
 
-    def render(self) -> str:
+    def render(self, openmetrics: bool = False) -> str:
         """Render this sample as an exposition line."""
         if not self.labels:
             return f"{self.name} {format_value(self.value)}"
-        rendered = ",".join(
-            f'{key}="{escape_label_value(value)}"' for key, value in self.labels
-        )
+        labels = self.labels
+        if openmetrics:  # which wants bucket bounds written as floats
+            labels = tuple((k, repr(float(v)) if k == "le" and v != "+Inf" else v) for k, v in labels)
+        rendered = ",".join(f'{key}="{escape_label_value(value)}"' for key, value in labels)
         return f"{self.name}{{{rendered}}} {format_value(self.value)}"
 
 
@@ -240,13 +247,22 @@ class Metric:
         """Produce the samples for this metric."""
         raise NotImplementedError
 
-    def render(self) -> str:
+    def render(self, openmetrics: bool = False) -> str:
         """Render this metric's HELP, TYPE and samples."""
+        family = self.name
+        samples = self.collect()
+        documentation = escape_help(self.documentation)
+        if openmetrics:
+            documentation = documentation.replace('"', '\\"')
+            if self.metric_type == "counter":
+                # The family is named without the suffix, its samples with it.
+                family = family.removesuffix("_total")
+                samples = [Sample(f"{family}_total", s.labels, s.value) for s in samples]
         lines = []
-        if self.documentation:
-            lines.append(f"# HELP {self.name} {escape_help(self.documentation)}")
-        lines.append(f"# TYPE {self.name} {self.metric_type}")
-        lines.extend(sample.render() for sample in self.collect())
+        if documentation:
+            lines.append(f"# HELP {family} {documentation}")
+        lines.append(f"# TYPE {family} {self.metric_type}")
+        lines.extend(sample.render(openmetrics) for sample in samples)
         return "\n".join(lines)
 
     def __repr__(self) -> str:
@@ -496,35 +512,20 @@ class Histogram(Metric):
 
     def collect(self) -> List[Sample]:
         """Produce bucket, sum and count samples for every label set."""
+        # One snapshot: read separately, an observation made in between would
+        # leave the +Inf bucket disagreeing with the count.
         with self._lock:
-            keys = list(self._series)
+            snapshot = [(key, list(s.counts), s.total, s.count) for key, s in self._series.items()]
         samples: List[Sample] = []
-        for key in keys:
-            cumulative = self.bucket_counts(**dict(key))
-            # bucket_counts returns one entry per bound *plus* the +Inf bucket,
-            # which is emitted separately below. The shorter sequence is meant to
-            # govern here, so strict=False is deliberate rather than an oversight.
-            for bound, total in zip(self.bounds, cumulative, strict=False):
-                samples.append(
-                    Sample(
-                        f"{self.name}_bucket",
-                        key + (("le", format_value(bound)),),
-                        total,
-                    )
-                )
-            samples.append(
-                Sample(
-                    f"{self.name}_bucket",
-                    key + (("le", "+Inf"),),
-                    cumulative[-1],
-                )
-            )
-            samples.append(
-                Sample(f"{self.name}_sum", key, self.sample_sum(**dict(key)))
-            )
-            samples.append(
-                Sample(f"{self.name}_count", key, self.sample_count(**dict(key)))
-            )
+        for key, counts, total, count in snapshot:
+            running = 0
+            # counts has one more entry than bounds: the +Inf bucket, added below.
+            for bound, observed in zip(self.bounds, counts, strict=False):
+                running += observed
+                samples.append(Sample(f"{self.name}_bucket", key + (("le", format_value(bound)),), running))
+            samples.append(Sample(f"{self.name}_bucket", key + (("le", "+Inf"),), count))
+            samples.append(Sample(f"{self.name}_sum", key, total))
+            samples.append(Sample(f"{self.name}_count", key, count))
         return samples
 
 
@@ -582,16 +583,18 @@ class MetricsRegistry:
         with self._lock:
             return tuple(self._metrics)
 
-    def render(self) -> str:
+    def render(self, openmetrics: bool = False) -> str:
         """
-        Render the whole registry in the text exposition format.
+        Render the whole registry, as Prometheus text or as OpenMetrics.
 
         Ends with a newline, which the format requires: a payload whose final
         sample is unterminated is treated as truncated.
         """
         with self._lock:
             metrics = list(self._metrics.values())
-        blocks = [metric.render() for metric in metrics]
+        blocks = [metric.render(openmetrics) for metric in metrics]
+        if openmetrics:
+            blocks.append("# EOF")
         return "\n".join(block for block in blocks if block) + "\n"
 
     def __repr__(self) -> str:
@@ -699,12 +702,75 @@ class DownloadMetrics:
         ratio = 0.0 if total_bytes <= 0 else completed_bytes / total_bytes
         self.progress_ratio.set(min(1.0, max(0.0, ratio)), **labels)
 
-    def render(self) -> str:
+    def render(self, openmetrics: bool = False) -> str:
         """Render the underlying registry."""
-        return self.registry.render()
+        return self.registry.render(openmetrics)
 
     def __repr__(self) -> str:
         return f"DownloadMetrics(namespace={self.namespace!r})"
+
+
+class MetricsRecorder:
+    """
+    What the download engine reports into, when it was given metrics at all.
+
+    Recording must never change how a download ends, so no method raises; the
+    first failure is logged and the figures are then incomplete.
+    """
+
+    def __init__(self, metrics: Optional[DownloadMetrics]) -> None:
+        self._metrics = metrics
+        self._failed = False
+        # A series appears on first use; adding nothing shows the zeros at once.
+        self._record(lambda m: m.bytes_downloaded.inc(0))
+        self._record(lambda m: m.chunk_retries.inc(0))
+        self._record(lambda m: m.active_workers.inc(0))
+
+    def _record(self, update: Callable[[DownloadMetrics], None]) -> None:
+        if self._metrics is None:
+            return
+        try:
+            update(self._metrics)
+        except Exception as err:
+            if not self._failed:
+                self._failed = True
+                logger.warning("metrics.error", error=str(err), kind=type(err).__name__)
+
+    def session_started(self, completed_bytes: int, total_bytes: int) -> None:
+        self.progress(completed_bytes, total_bytes)
+
+    def progress(self, completed_bytes: int, total_bytes: int) -> None:
+        self._record(lambda m: m.set_progress(completed_bytes, total_bytes))
+
+    def workers(self, change: int) -> None:
+        # A change, not a total: engines may share one set of metrics.
+        self._record(lambda m: m.active_workers.inc(change))
+
+    def chunk_done(self, fetched: int, kept: int, seconds: float) -> None:
+        """``kept`` bytes arrived in an earlier attempt, so they count but were not timed."""
+        self._record(lambda m: m.bytes_downloaded.inc(kept))
+        self._record(lambda m: m.record_chunk(fetched, seconds))
+
+    def retried(self) -> None:
+        self._record(lambda m: m.record_retry())
+
+
+def _wants_openmetrics(accept: str) -> bool:
+    """True when ``Accept`` names OpenMetrics 1.0.0 and does not prefer plain text."""
+    openmetrics = text = 0.0
+    for entry in accept.split(","):
+        kind, _, rest = entry.partition(";")
+        params = dict(p.strip().partition("=")[::2] for p in rest.split(";"))
+        try:
+            quality = float(params.get("q", "1"))
+        except ValueError:
+            quality = 0.0
+        kind = kind.strip().lower()
+        if kind == "application/openmetrics-text" and params.get("version", "1.0.0").strip('"') == "1.0.0":
+            openmetrics = max(openmetrics, quality)
+        elif kind == "text/plain":
+            text = max(text, quality)
+    return openmetrics > 0 and openmetrics >= text
 
 
 class _MetricsHandler(BaseHTTPRequestHandler):
@@ -723,9 +789,11 @@ class _MetricsHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"404: try " + METRICS_PATH.encode("ascii") + b"\n")
             return
 
-        payload = self.registry.render().encode("utf-8")
+        openmetrics = _wants_openmetrics(self.headers.get("Accept", ""))
+        text = self.registry.render(openmetrics=True) if openmetrics else self.registry.render()
+        payload = text.encode("utf-8")
         self.send_response(200)
-        self.send_header("Content-Type", CONTENT_TYPE)
+        self.send_header("Content-Type", OPENMETRICS_CONTENT_TYPE if openmetrics else CONTENT_TYPE)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -850,6 +918,8 @@ class MetricsServer:
             )
         self._thread = threading.Thread(
             target=self._server.serve_forever,
+            # How long stop() may take to be noticed, at the end of a download.
+            kwargs={"poll_interval": 0.1},
             name="reliadl-metrics",
             daemon=True,
         )

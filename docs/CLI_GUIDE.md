@@ -112,6 +112,8 @@ The same settings coming from a configuration file or the Python API may be shar
 
 The former `--adachunk` and `--whittle` flags are rejected with the name of their replacement.
 
+**Metrics**: `download` and `resume` take `--metrics-port PORT`, which serves Prometheus metrics on `http://127.0.0.1:PORT/metrics` until the command ends. `0` picks a free port and prints it. If the port cannot be bound, nothing is downloaded and the exit status is `1`. See [OBSERVABILITY.md](OBSERVABILITY.md) section 2.
+
 **Tracing**: with the `otel` extra installed (`pip install 'reliadl[otel]'`), `download` and `resume` send OpenTelemetry spans to the collector named by `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (OTLP/HTTP). An unreachable collector adds at most 2 seconds to the end of a download. See [OBSERVABILITY.md](OBSERVABILITY.md) section 3.
 
 ---
@@ -341,7 +343,7 @@ error. A missing, corrupt or incompatible file exits with status `1`.
 
 ### 4.5 `top` — Real-Time Telemetry Dashboard
 
-Prints the metrics served by a local Prometheus exporter, every 2 seconds until interrupted. If the server does not answer, or answers with an error, it says so and prints no figures.
+Prints the metrics served by a local Prometheus exporter, such as a download started with `--metrics-port` (pass `top` the same port), every 2 seconds until interrupted. If the server does not answer, or answers with an error, it says so and prints no figures.
 
 **Syntax**:
 ```bash

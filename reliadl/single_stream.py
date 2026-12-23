@@ -16,6 +16,7 @@ import asyncio
 import errno
 import os
 import shutil
+import time
 from pathlib import Path
 from typing import IO, Any, Awaitable, Callable, Collection, Optional
 
@@ -74,6 +75,7 @@ class SingleStreamFetch:
         self.total: Optional[int] = None  # None: nobody declared a length
         self.received = 0
         self.retries = 0
+        self.seconds = 0.0  # what the successful attempt took
         self.digests: dict[str, str] = {}
 
     async def run(self) -> None:
@@ -81,7 +83,9 @@ class SingleStreamFetch:
         max_attempts = max(1, self._config.max_retries_per_chunk)
         while True:
             try:
+                started = time.monotonic()
                 await self._attempt()
+                self.seconds = time.monotonic() - started
                 return
             except ReliaDLError as err:
                 if not err.is_retryable or self.retries + 1 >= max_attempts:

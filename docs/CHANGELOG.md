@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Features
+- **telemetry**: `download` and `resume` take `--metrics-port`, `DownloadEngine` takes `metrics=`, and the metrics server offers OpenMetrics to scrapers that ask for it
 - **telemetry**: OpenTelemetry tracing of downloads with the `otel` extra, turned on by the standard OTLP endpoint variables or by passing a tracer to `DownloadEngine`
 - **ci**: Upgrade Conventional Commit changelog generator and add auto release log workflow ([#110](https://github.com/PxA-Labs/ReliaDL/pull/110))
 - **dist**: System package manager distribution (Homebrew, WinGet, Scoop, DEB, RPM)
@@ -20,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **cli**: Make sub-block localization reachable from the command line
 
 ### Bug Fixes
+- **telemetry**: A scrape during a transfer can no longer see a histogram whose `+Inf` bucket disagrees with its count
 - **state**: Recovery from a damaged state file no longer overwrites the good backup, and continues even if the repair cannot be written
 - **state**: Deeply nested or non-finite state files are reported as corrupt instead of crashing
 - **engine**: A false `Content-Length: 0` from `HEAD` no longer produces an empty file, and encoded range replies are refused

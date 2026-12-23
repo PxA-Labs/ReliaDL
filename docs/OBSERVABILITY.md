@@ -23,7 +23,7 @@ ChunkGuard is designed with cloud-native, enterprise-grade observability and mon
          ▼                           ▼                           ▼
 ┌───────────────────┐       ┌───────────────────┐       ┌───────────────────┐
 │ Prometheus Metrics│       │  OpenTelemetry    │       │ Structured JSON   │
-│ (Port 9100 / Push)│       │  (OTLP Exporter)  │       │ Logs (structlog)  │
+│   (HTTP scrape)   │       │  (OTLP Exporter)  │       │ Logs (structlog)  │
 └────────┬──────────┘       └────────┬──────────┘       └────────┬──────────┘
          │                           │                           │
          ▼                           ▼                           ▼
@@ -36,15 +36,8 @@ ChunkGuard is designed with cloud-native, enterprise-grade observability and mon
 
 ### 2.1 Metrics Catalog
 
-> **Status: Library, not wired.** `DownloadMetrics` is implemented and
-> unit-tested, but `download_engine.py` never instantiates it, so a running
-> transfer increments nothing. A `MetricsServer` started today serves these
-> names with zero values indefinitely. The catalog below is what *would* be
-> exported once the engine is wired to it; treat it as a specification, not as
-> something you can scrape and alert on. Wiring it is tracked as outstanding
-> work — it belongs on the per-chunk completion path, which is also the path
-> that previously carried a per-chunk `fsync` regression, so it needs a
-> before/after measurement rather than a quick patch.
+The download engine feeds these when it is given a `DownloadMetrics`, which the
+`--metrics-port` option of `download` and `resume` does for you.
 
 These are the metrics `DownloadMetrics` actually registers. The list is
 deliberately short, and it is the complete set — a dashboard or alert rule built
@@ -68,25 +61,43 @@ it silently breaks every existing dashboard and recording rule. Pass
 document described labels such as `status`, `download_id` and `mount_point`;
 none are implemented, so no metric can be split by them.
 
-### 2.2 Exporter Configuration
+**When they change.** Bytes, duration, throughput and progress move when a chunk
+completes, not as its bytes arrive. A single-stream download (no byte ranges)
+counts as one chunk, though its progress ratio moves as data arrives; while the
+server has sent no length, the ratio stays 0 until the end. `bytes_downloaded`
+counts this process's transfer only: chunks a resume finds on disk are not
+counted, though they are in the progress ratio. The two histograms have no series
+until a chunk completes.
 
-ReliaDL exposes an embedded HTTP metrics endpoint. There is no Pushgateway
-support — an earlier revision of this document described a `mode` switch and a
-`pushgateway` block, and neither key is read by the configuration loader.
+### 2.2 Serving them
 
-```yaml
-# reliadl.yaml
-telemetry:
-  metrics:
-    enabled: true
-    listen_host: "0.0.0.0"
-    listen_port: 9100
-    path: "/metrics"
+```bash
+reliadl download --url https://example.com/file.iso --output file.iso --metrics-port 9100
+curl http://127.0.0.1:9100/metrics
+reliadl top --metrics-port 9100 --once
 ```
 
-The server itself is `MetricsServer` in `reliadl.telemetry`, started from the
-code performing the transfer; there is no `reliadl metrics` subcommand. See
-[DOCKER.md](DOCKER.md) section 4 for a worked example.
+The server listens on `127.0.0.1` only and closes when the command ends, so a
+scraper sees a download only while it runs, and may miss its last values. Port `0`
+picks a free port, which is printed. If the port cannot be bound the command
+stops before downloading anything.
+
+From Python, pass the metrics to the engine and serve them yourself:
+
+```python
+from reliadl.download_engine import DownloadEngine
+from reliadl.telemetry import DownloadMetrics, MetricsServer
+
+metrics = DownloadMetrics()
+with MetricsServer(metrics.registry, port=9100):
+    await DownloadEngine(metrics=metrics).download(url, "file.iso")
+```
+
+A scraper whose `Accept` header asks for `application/openmetrics-text` gets
+OpenMetrics 1.0.0; any other gets the Prometheus text format (0.0.4). If a metric
+cannot be recorded, one `metrics.error` warning is logged and the download carries
+on. There is no Pushgateway support, and the `telemetry.metrics` keys in the
+configuration file are not read.
 
 ---
 
@@ -219,6 +230,10 @@ groups:
           description: "Chunks are completing slowly; check mirror health and bandwidth limits."
 ```
 
+`ReliaDLDownloadStalled` also fires for a healthy transfer whose single chunk, or
+single stream, takes longer than the window, because bytes are counted when it
+completes.
+
 **There is no integrity alert**, because no metric counts digest mismatches.
 `chunk_retries_total` rises when a chunk fails verification, but it rises for
 network failures too and cannot distinguish them. An integrity counter is the
@@ -230,8 +245,8 @@ an earlier revision of this document would never fire.
 
 ## 6. SRE Operational Runbook
 
-Until the engine is wired to `DownloadMetrics` (see section 2.1), these steps
-rely on logs and the CLI rather than on metrics.
+Metrics exist only while a download started with `--metrics-port` (or a caller's
+own server) is running, so these steps rely on logs and the CLI.
 
 ### 6.1 Diagnosing Stalled Downloads
 1. Inspect the log stream for `event="worker_timeout"` or HTTP 429 rate-limiting.

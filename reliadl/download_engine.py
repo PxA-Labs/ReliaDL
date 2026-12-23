@@ -81,6 +81,7 @@ from reliadl.settle import settle, settle_in_thread
 from reliadl.single_stream import SingleStreamFetch
 from reliadl.sparse_writer import SparseFileWriter
 from reliadl.state_manager import StateManager
+from reliadl.telemetry.metrics import DownloadMetrics, MetricsRecorder
 from reliadl.telemetry.tracing import NO_SPAN, Span, host_of, session_span
 
 logger = get_logger("reliadl.download_engine")
@@ -220,6 +221,8 @@ class DownloadEngine:
     cleanly; the awaiting ``download``/``resume`` call then raises
     ``DownloadCancelledError`` after the state file has been written.
 
+    ``metrics`` is fed as chunks complete; serving it is up to the caller.
+
     Sessions are traced when ``tracer`` or ``tracer_provider`` is given, or an
     OTLP endpoint is set in the environment; see ``reliadl.telemetry.tracing``.
     """
@@ -234,6 +237,7 @@ class DownloadEngine:
         policy_callback: Optional[Callable[[SchedulingPolicy], None]] = None,
         tracer: Any = None,
         tracer_provider: Any = None,
+        metrics: Optional[DownloadMetrics] = None,
     ) -> None:
         self._config = config if config is not None else DownloadConfig()
         self._state_manager = state_manager if state_manager is not None else StateManager(
@@ -245,6 +249,7 @@ class DownloadEngine:
         self._tracer = tracer
         self._tracer_provider = tracer_provider
         self._span = NO_SPAN  # the current session's
+        self._metrics = MetricsRecorder(metrics)
         # What the current (or last) session actually does; None before the first.
         self.scheduling_policy: Optional[SchedulingPolicy] = None
         self._shutdown = asyncio.Event()
@@ -438,6 +443,7 @@ class DownloadEngine:
             required.append(("sha256", manifest.artifact_metadata.file_hash_sha256, "manifest"))
 
         self._reset_progress()
+        self._metrics.session_started(0, 0)
         self._scheduler = None
         self._download_id = uuid.uuid4().hex
         self._stream_status = ChunkStatus.IN_PROGRESS
@@ -452,7 +458,12 @@ class DownloadEngine:
 
         def progressed(received: int) -> None:
             self._in_flight[0] = received
+            self._metrics.progress(received, self._total_bytes or 0)
             self._emit_progress()
+
+        def backoff(attempt: int, err: ReliaDLError) -> float:
+            self._metrics.retried()
+            return self._backoff_delay(attempt, err)
 
         fetch = SingleStreamFetch(
             client,
@@ -463,7 +474,7 @@ class DownloadEngine:
             probed_size=info.size,
             required_size=manifest.artifact_metadata.file_size_bytes if manifest else None,
             throttle=self._throttle,
-            backoff=self._backoff_delay,
+            backoff=backoff,
             on_open=opened,
             on_progress=progressed,
         )
@@ -534,7 +545,13 @@ class DownloadEngine:
     async def _run_stream(self, fetch: SingleStreamFetch) -> None:
         with self._span.child("download.worker", {"reliadl.worker.index": 0}) as span:
             fetch.span = span
-            await fetch.run()
+            self._metrics.workers(1)
+            try:
+                await fetch.run()
+            finally:
+                self._metrics.workers(-1)
+            self._metrics.chunk_done(fetch.received, 0, fetch.seconds)
+            self._metrics.progress(fetch.received, fetch.received)
 
     def _stream_interrupted(self, fetch: SingleStreamFetch, output: Path) -> str:
         """What an interrupted single stream left behind, which depends on how far it got."""
@@ -867,6 +884,7 @@ class DownloadEngine:
         self._completed_bytes = sum(c.size for c in state.completed_chunks)
         self._resumed_bytes = self._completed_bytes
         self._state = state
+        self._metrics.session_started(self._completed_bytes, state.file_size)
         # What an earlier session recorded was synced before it was recorded.
         self._durable = {c.index for c in state.completed_chunks}
         self._sync_failed = False
@@ -970,12 +988,14 @@ class DownloadEngine:
                         continue
                     return
                 self._active_workers += 1
+                self._metrics.workers(1)
                 try:
                     await self._download_chunk_with_retries(
                         client, info, chunk, state.hash_algorithm, writer, span
                     )
                 finally:
                     self._active_workers -= 1
+                    self._metrics.workers(-1)
                 # The state file may only claim bytes that are durable on disk, so a
                 # checkpoint always fsyncs before it saves. See _maybe_checkpoint for
                 # why this does not happen on every chunk.
@@ -1002,6 +1022,7 @@ class DownloadEngine:
             selection = await self._select_mirror(exclude=self._failed_mirrors.get(chunk.index, ()))
             started = time.monotonic()
             url = selection.url if selection else info.url
+            kept = self._verified_prefix.get(chunk.index, 0)  # not fetched again
             attributes = {
                 "reliadl.chunk.index": chunk.index,
                 "reliadl.chunk.byte_range": f"{chunk.start_byte}-{chunk.end_byte}",
@@ -1030,6 +1051,7 @@ class DownloadEngine:
                     logger.error("chunk.abandoned", chunk=chunk.index, attempts=chunk.retries + 1, error=str(err))
                     raise
                 chunk.mark_failed(str(err))
+                self._metrics.retried()
                 delay = self._backoff_delay(chunk.retries, err)
                 logger.warning(
                     "chunk.retry",
@@ -1055,6 +1077,8 @@ class DownloadEngine:
             self._failed_mirrors.pop(chunk.index, None)
             self._in_flight.pop(chunk.index, None)
             self._completed_bytes += chunk.size
+            self._metrics.chunk_done(chunk.size - kept, kept, elapsed)
+            self._metrics.progress(self._completed_bytes, self._total_bytes or 0)
             self._emit_progress(force=True)
             return
 
