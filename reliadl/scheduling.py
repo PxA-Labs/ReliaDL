@@ -91,6 +91,8 @@ class SchedulingPolicy:
     warnings: tuple[str, ...] = ()
     # A resume whose state file already plans every byte: nothing is left to size.
     layout_final: bool = False
+    # The origin has no usable byte ranges: one plain GET, nothing to schedule.
+    single_stream: bool = False
 
     @property
     def adaptive_mirrors(self) -> bool:
@@ -98,6 +100,8 @@ class SchedulingPolicy:
 
     @property
     def chunk_plan(self) -> str:
+        if self.single_stream:
+            return "single-stream"
         if self.manifest:
             return "manifest"
         return "adaptive" if self.adaptive_chunks else "fixed"
@@ -155,6 +159,31 @@ def resolve_policy(
         sub_block_repair=sub_block_repair,
         warnings=tuple(warnings),
     )
+
+
+def single_stream_policy(
+    *,
+    origin_url: str,
+    adaptive_chunks: bool,
+    adaptive_mirrors: bool,
+    mirrors: Sequence[str],
+    manifest: bool,
+) -> SchedulingPolicy:
+    """The policy left when the origin cannot serve byte ranges, naming what is lost."""
+    warnings = [
+        "The server does not offer usable byte ranges: downloading over a single connection, "
+        "so worker and chunk-size settings do not apply and an interrupted download cannot be resumed."
+    ]
+    if adaptive_chunks:
+        warnings.append("Adaptive chunk sizing has no effect on a single stream.")
+    if adaptive_mirrors or alternative_mirrors(origin_url, mirrors):
+        warnings.append("Configured mirrors are not used: a single stream comes from the source URL only.")
+    if manifest:
+        warnings.append(
+            "The manifest is used only to check the size and SHA-256 of the whole file; "
+            "a corrupt block cannot be located or repaired."
+        )
+    return SchedulingPolicy(manifest=manifest, single_stream=True, warnings=tuple(warnings))
 
 
 def derive_mirror_id(url: str, index: int) -> str:

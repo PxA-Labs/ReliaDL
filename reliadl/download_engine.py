@@ -8,6 +8,9 @@ positional writes, hashed on the fly, and checkpointed to the session state
 file once its bytes are on disk. An interrupted session (Ctrl+C, SIGTERM, a
 chunk that exhausts its retries) leaves a state file that ``resume`` picks up,
 re-verifying every chunk it claims to have before trusting it.
+
+An origin that cannot serve ranges is fetched with one plain GET instead (see
+``reliadl.single_stream``). That transfer has no state file and cannot be resumed.
 """
 
 from __future__ import annotations
@@ -21,14 +24,12 @@ import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Optional, Sequence, Union
+from typing import Any, Callable, Coroutine, Optional, Sequence, Union
 
 import httpx
 
 from reliadl.exceptions import (
     ChunkHashMismatchError,
-    ClientError,
-    ConnectionError,
     DownloadCancelledError,
     FileHashMismatchError,
     HTTPError,
@@ -37,9 +38,7 @@ from reliadl.exceptions import (
     PreconditionFailedError,
     RangeNotSupportedError,
     ReliaDLError,
-    ServerError,
     SubBlockCorruptedError,
-    TimeoutError,
 )
 from reliadl.hash_verifier import (
     StreamingHashVerifier,
@@ -47,6 +46,7 @@ from reliadl.hash_verifier import (
     constant_time_compare,
     normalize_hash,
 )
+from reliadl.http_errors import http_error, parse_int, transport_error
 from reliadl.logger import get_logger
 from reliadl.models import (
     ChunkState,
@@ -60,6 +60,7 @@ from reliadl.models import (
 from reliadl.rate_limiter import TokenBucketRateLimiter
 from reliadl.manifest import (
     DEFAULT_SUB_BLOCK_SIZE,
+    ChunkManifest,
     SubBlockStreamValidator,
     load_manifest,
 )
@@ -69,7 +70,10 @@ from reliadl.scheduling import (
     SchedulingPolicy,
     TransferScheduler,
     resolve_policy,
+    single_stream_policy,
 )
+from reliadl.settle import settle, settle_in_thread
+from reliadl.single_stream import SingleStreamFetch
 from reliadl.sparse_writer import SparseFileWriter
 from reliadl.state_manager import StateManager
 
@@ -176,13 +180,6 @@ def plan_chunks(file_size: int, chunk_size: int) -> list[ChunkState]:
     ]
 
 
-def _parse_int(value: Optional[str]) -> Optional[int]:
-    try:
-        return int(value) if value is not None else None
-    except ValueError:
-        return None
-
-
 def _parse_content_range(value: Optional[str]) -> Optional[tuple[int, int, Optional[int]]]:
     """Parse ``bytes <start>-<end>/<total|*>`` into ``(start, end, total)``."""
     if not value or not value.lower().startswith("bytes "):
@@ -193,45 +190,6 @@ def _parse_content_range(value: Optional[str]) -> Optional[tuple[int, int, Optio
         return int(start), int(end), None if total in ("", "*") else int(total)
     except ValueError:
         return None
-
-
-def _retry_after_seconds(response: httpx.Response) -> Optional[float]:
-    value = response.headers.get("retry-after")
-    if value is None:
-        return None
-    try:
-        return max(0.0, float(value))
-    except ValueError:
-        return None
-
-
-def _http_error(response: httpx.Response, url: str) -> HTTPError:
-    """Map a non-success response onto the ReliaDL HTTP error hierarchy."""
-    status = response.status_code
-    message = f"HTTP {status} {response.reason_phrase} from {url}"
-    headers = dict(response.headers)
-    if status == 412:
-        return PreconditionFailedError(message, etag=response.headers.get("etag"), url=url)
-    if 400 <= status < 500:
-        return ClientError(
-            message,
-            retry_after=_retry_after_seconds(response),
-            status_code=status,
-            response_headers=headers,
-            url=url,
-        )
-    if status >= 500:
-        return ServerError(message, status_code=status, response_headers=headers, url=url)
-    return HTTPError(message, status_code=status, response_headers=headers, url=url, is_retryable=False)
-
-
-def _transport_error(err: httpx.HTTPError, url: str) -> NetworkError:
-    """Map an httpx transport failure onto the ReliaDL network error hierarchy."""
-    if isinstance(err, httpx.TimeoutException):
-        return TimeoutError(f"Timed out talking to {url}: {err!r}", url=url, cause=err)
-    if isinstance(err, httpx.ConnectError):
-        return ConnectionError(f"Could not connect to {url}: {err}", host=httpx.URL(url).host, url=url, cause=err)
-    return NetworkError(f"Transfer from {url} failed: {err!r}", url=url, cause=err)
 
 
 class DownloadEngine:
@@ -271,6 +229,9 @@ class DownloadEngine:
         # tracked separately so a retried chunk does not count twice.
         self._in_flight: dict[int, int] = {}
         self._state: Optional[DownloadState] = None
+        self._total_bytes: Optional[int] = 0  # None while the size is unknown
+        # Set only in a single-stream session, whose whole file counts as one chunk.
+        self._stream_status: Optional[ChunkStatus] = None
         # -- Checkpointing configuration --
     # Checkpointing is serialized and rate-limited. Serialized because every
         # worker writes the same DownloadState object to the same path, so two
@@ -315,14 +276,11 @@ class DownloadEngine:
         part_path = output.with_name(output.name + PART_SUFFIX)
         expected = normalize_hash(expected_hash) if expected_hash else None
 
+        self._shutdown.clear()
         async with self._build_client() as client:
             info = await self.probe(client, url)
             if not info.accepts_ranges or info.size is None:
-                raise RangeNotSupportedError(
-                    f"{url} does not support byte-range requests "
-                    "(no 'Accept-Ranges: bytes' and no 206 reply to a range probe)",
-                    url=url,
-                )
+                return await self._download_single_stream(client, info, url, output, expected)
 
             state = DownloadState(
                 download_id=uuid.uuid4().hex,
@@ -373,19 +331,158 @@ class DownloadEngine:
                 check_disk_space=self._config.pre_check_disk_space,
             )
             state_path = self._state_manager.get_state_path(output)
-            return await self._run(client, info, state, state_path, writer)
+            try:
+                return await self._run(client, info, state, state_path, writer)
+            except RangeNotSupportedError as err:
+                # Starting over is only right when nothing is lost by it. A
+                # finished chunk proves the server can do ranges, so that session
+                # stays on disk for resume; and a mirror that ignores ranges says
+                # nothing about the origin.
+                if err.url not in (url, info.url) or state.completed_chunks:
+                    raise
+                logger.warning("download.ranges_ignored", url=url, error=str(err))
+                part_path.unlink(missing_ok=True)
+                self._remove_state(state_path)
+                return await self._download_single_stream(client, info, url, output, expected)
+
+    async def _download_single_stream(
+        self,
+        client: httpx.AsyncClient,
+        info: RemoteFileInfo,
+        url: str,
+        output: Path,
+        expected: Optional[str],
+    ) -> DownloadResult:
+        """Fetch the whole file over one connection, for origins without usable ranges."""
+        config = self._config
+        manifest = self._open_manifest(config.manifest_path, info.size) if config.manifest_path else None
+        self.scheduling_policy = single_stream_policy(
+            origin_url=url,
+            adaptive_chunks=config.adaptive_chunk_sizing,
+            adaptive_mirrors=config.adaptive_mirror_routing,
+            mirrors=config.mirrors,
+            manifest=manifest is not None,
+        )
+        # What the finished file has to hash to, per algorithm. The configured
+        # algorithm is always computed, because the result reports it.
+        required = [(config.hash_algorithm, expected, "expected")] if expected else []
+        if manifest is not None:
+            required.append(("sha256", manifest.artifact_metadata.file_hash_sha256, "manifest"))
+
+        self._reset_progress()
+        self._scheduler = None
+        self._download_id = uuid.uuid4().hex
+        self._stream_status = ChunkStatus.IN_PROGRESS
+        self._announce_policy()
+
+        def opened(total: Optional[int]) -> None:
+            self._total_bytes = total
+            # The .part file an earlier session would resume from is gone now.
+            self._remove_state(self._state_manager.get_state_path(output))
+            logger.info("download.start", url=url, size=total, mode="single-stream")
+
+        def progressed(received: int) -> None:
+            self._in_flight[0] = received
+            self._emit_progress()
+
+        fetch = SingleStreamFetch(
+            client,
+            url,
+            output.with_name(output.name + PART_SUFFIX),
+            config=config,
+            algorithms={config.hash_algorithm, *(algorithm for algorithm, _, _ in required)},
+            probed_size=info.size,
+            required_size=manifest.artifact_metadata.file_size_bytes if manifest else None,
+            throttle=self._throttle,
+            backoff=self._backoff_delay,
+            on_open=opened,
+            on_progress=progressed,
+        )
+        self._active_workers = 1
+        try:
+            await self._until_shutdown(fetch.run())
+            for algorithm, digest, source in required:
+                if not constant_time_compare(fetch.digests[algorithm], digest):
+                    cut = "" if fetch.total is not None else (
+                        " (the server sent no length, so the transfer may have been cut short)"
+                    )
+                    raise FileHashMismatchError(
+                        f"Downloaded file hash {fetch.digests[algorithm]} does not match "
+                        f"{source} {digest}{cut}; nothing was kept",
+                        expected_hash=digest,
+                        computed_hash=fetch.digests[algorithm],
+                    )
+            fetch.publish(output)
+        except BaseException:
+            fetch.discard()
+            raise
+        finally:
+            self._active_workers = 0
+
+        confirmed = bool(required) or fetch.total is not None
+        if not confirmed:
+            logger.warning(
+                "download.completeness_unconfirmed",
+                path=str(output),
+                size=fetch.received,
+                reason="the server sent no length and no expected hash was given",
+            )
+        self._in_flight = {}
+        self._total_bytes = self._completed_bytes = fetch.received
+        self._stream_status = ChunkStatus.COMPLETE
+        self._emit_progress(force=True)
+        elapsed = time.monotonic() - self._started_at
+        logger.info("download.complete", path=str(output), size=fetch.received, seconds=round(elapsed, 3))
+        return DownloadResult(
+            output_path=output,
+            file_hash=fetch.digests[config.hash_algorithm],
+            is_verified=bool(required),
+            file_size=fetch.received,
+            total_chunks=1,
+            chunks_retried=1 if fetch.retries else 0,
+            total_bytes_downloaded=fetch.received,
+            elapsed_seconds=elapsed,
+            average_speed_bps=fetch.received / elapsed if elapsed > 0 else 0.0,
+            download_id=self._download_id,
+            single_stream=True,
+            completeness_confirmed=confirmed,
+        )
+
+    async def _until_shutdown(self, transfer: Coroutine[Any, Any, None]) -> None:
+        """Await a single-stream transfer, aborting it if a shutdown is requested first."""
+        task = asyncio.create_task(transfer)
+        stop = asyncio.create_task(self._shutdown.wait())
+        try:
+            await asyncio.wait({task, stop}, return_when=asyncio.FIRST_COMPLETED)
+            if self._shutdown.is_set() and not task.done():
+                raise DownloadCancelledError(
+                    "Download interrupted. The server does not support byte ranges, so it "
+                    "cannot be resumed: the partial file was removed and a new download "
+                    "starts from the beginning"
+                )
+            await task
+        finally:
+            stop.cancel()
+            # Nothing may still be writing when the caller removes the file.
+            task.cancel()
+            await settle(asyncio.gather(task, return_exceptions=True))
 
     async def resume(self, state_path: Union[str, Path]) -> DownloadResult:
         """Continue the session recorded in ``state_path``."""
         path = Path(state_path).resolve()
         state = self._state_manager.load(path)
+        self._shutdown.clear()
         part_path = Path(state.output_path or state.target_path + PART_SUFFIX)
 
         async with self._build_client() as client:
             info = await self.probe(client, state.url)
             if not info.accepts_ranges or info.size is None:
+                # Restarting as a single stream would throw away verified chunks
+                # over what may be one misbehaving edge, so that is left to the user.
                 raise RangeNotSupportedError(
-                    f"{state.url} no longer supports byte-range requests",
+                    f"{state.url} no longer supports byte-range requests, so the saved chunks "
+                    "cannot be continued; they were kept in case it recovers, and a new "
+                    "download of the same file starts over on a single connection",
                     url=state.url,
                 )
             if info.size != state.file_size or (
@@ -403,7 +500,13 @@ class DownloadEngine:
                 for chunk in state.chunks:
                     self._reset_chunk(chunk)
             writer = SparseFileWriter(part_path, state.file_size, check_disk_space=False)
-            await asyncio.to_thread(self._revalidate_chunks, state, writer)
+            try:
+                await asyncio.to_thread(self._revalidate_chunks, state, writer)
+            except BaseException:
+                # Re-hashing can take minutes, so a cancelled resume does not wait
+                # for it: closing the writer makes its next read fail instead.
+                await settle_in_thread(writer.close)
+                raise
             state.status = DownloadStatus.DOWNLOADING
             _drop_conflicting_chunks(state)
             policy = self._resume_policy(state)
@@ -426,15 +529,16 @@ class DownloadEngine:
 
         HEAD is tried first. Servers that reject HEAD or do not advertise
         ``Accept-Ranges`` get a one-byte range GET, whose 206 and
-        ``Content-Range`` total settle both questions at once.
+        ``Content-Range`` total settle both questions at once. Any other answer
+        means ranges are unusable, which includes the 416 an empty file gets.
         """
         try:
             head = await client.head(url)
         except httpx.HTTPError as err:
-            raise _transport_error(err, url) from err
+            raise transport_error(err, url) from err
 
         if head.is_success:
-            size = _parse_int(head.headers.get("content-length"))
+            size = parse_int(head.headers.get("content-length"))
             if size is not None and head.headers.get("accept-ranges", "").lower() == "bytes":
                 return RemoteFileInfo(
                     url=str(head.url),
@@ -458,17 +562,19 @@ class DownloadEngine:
                         etag=etag,
                         last_modified=last_modified,
                     )
-                if not response.is_success:
-                    raise _http_error(response, url)
+                unsatisfiable = response.status_code == 416
+                if not response.is_success and not unsatisfiable:
+                    raise http_error(response, url)
                 return RemoteFileInfo(
                     url=str(response.url),
-                    size=_parse_int(response.headers.get("content-length")),
+                    # A 416 carries the length of its error page, not of the file.
+                    size=None if unsatisfiable else parse_int(response.headers.get("content-length")),
                     accepts_ranges=False,
                     etag=etag,
                     last_modified=last_modified,
                 )
         except httpx.HTTPError as err:
-            raise _transport_error(err, url) from err
+            raise transport_error(err, url) from err
 
     # ── Session orchestration ──────────────────────────────────────────────
 
@@ -538,6 +644,24 @@ class DownloadEngine:
             recorded["manifest_path"] = str(Path(manifest_path).resolve())
         return recorded or None
 
+    @staticmethod
+    def _open_manifest(path: str, file_size: Optional[int]) -> ChunkManifest:
+        """Load a manifest and reject one that is inconsistent or describes another file."""
+        manifest = load_manifest(path)
+        declared = manifest.artifact_metadata.file_size_bytes
+        if file_size is not None and declared != file_size:
+            raise PreconditionFailedError(
+                f"Manifest describes a {declared}-byte file but the server reports "
+                f"{file_size}; the manifest does not match this payload",
+            )
+        # The manifest's own Merkle root is checked against the chunk list it
+        # carries, so a manifest whose chunk hashes were altered after signing is
+        # rejected before a single byte is fetched.
+        if manifest.chunking_topology.merkle_tree_root:
+            # Raises ManifestError on mismatch.
+            manifest.verify_merkle_root()
+        return manifest
+
     def _load_manifest_chunks(
         self, file_size: int, path: Optional[str]
     ) -> Optional[list[ChunkState]]:
@@ -555,20 +679,7 @@ class DownloadEngine:
         """
         if not path:
             return None
-        manifest = load_manifest(path)
-        declared = manifest.artifact_metadata.file_size_bytes
-        if declared != file_size:
-            raise PreconditionFailedError(
-                f"Manifest describes a {declared}-byte file but the server reports "
-                f"{file_size}; the manifest does not match this payload",
-            )
-        # The manifest's own Merkle root is checked against the chunk list it
-        # carries, so a manifest whose chunk hashes were altered after signing is
-        # rejected before a single byte is fetched.
-        if manifest.chunking_topology.merkle_tree_root:
-            # Raises ManifestError on mismatch.
-            manifest.verify_merkle_root()
-
+        manifest = self._open_manifest(path, file_size)
         chunks: list[ChunkState] = []
         for entry in manifest.chunks:
             chunks.append(
@@ -625,8 +736,8 @@ class DownloadEngine:
         state_path: Path,
         writer: SparseFileWriter,
     ) -> DownloadResult:
-        self._shutdown.clear()
         self._reset_progress()
+        self._download_id = state.download_id
         self._total_bytes = state.file_size
         self._completed_bytes = sum(c.size for c in state.completed_chunks)
         self._resumed_bytes = self._completed_bytes
@@ -667,8 +778,9 @@ class DownloadEngine:
                 running = {w for w in workers if not w.done()}
                 failed = next((w for w in workers if w.done() and not w.cancelled() and w.exception()), None)
                 if failed is not None:
-                    await self._stop_workers(workers)
-                    self._checkpoint_interrupted(state, state_path, writer, status=DownloadStatus.FAILED)
+                    await settle(
+                        self._wind_down(workers, state, state_path, writer, DownloadStatus.FAILED)
+                    )
                     raise failed.exception()  # type: ignore[misc]
                 # Once every byte is in, let the workers finish on their own.
                 if self._shutdown.is_set() and not _is_complete(state):
@@ -676,15 +788,14 @@ class DownloadEngine:
             # Also reached when the last worker saw the shutdown and returned
             # before this loop did.
             if self._shutdown.is_set() and not _is_complete(state):
-                await self._stop_workers(workers)
-                self._checkpoint_interrupted(state, state_path, writer)
+                await settle(self._wind_down(workers, state, state_path, writer))
                 raise DownloadCancelledError(
                     f"Download interrupted; resume with: reliadl resume --state-file {state_path}",
                     state_file=str(state_path),
                 )
         except asyncio.CancelledError:
-            await self._stop_workers(workers)
-            self._checkpoint_interrupted(state, state_path, writer)
+            if not writer.is_closed:  # else cancelled while already winding down
+                await settle(self._wind_down(workers, state, state_path, writer))
             raise
         finally:
             shutdown_waiter.cancel()
@@ -893,8 +1004,10 @@ class DownloadEngine:
             async with client.stream("GET", target_url, headers=headers) as response:
                 if response.status_code == 200:
                     # A 200 to a ranged request means the server ignored the
-                    # range, or If-Range failed because the file changed.
-                    if info.if_range:
+                    # range, or If-Range failed because the file changed. A
+                    # reply still carrying the same validator rules out the latter.
+                    validators = (response.headers.get("etag"), response.headers.get("last-modified"))
+                    if info.if_range and info.if_range not in validators:
                         raise PreconditionFailedError(
                             f"Remote file changed during download (If-Range {info.if_range} no longer matches)",
                             etag=response.headers.get("etag"),
@@ -905,7 +1018,7 @@ class DownloadEngine:
                         url=target_url,
                     )
                 if response.status_code != 206:
-                    raise _http_error(response, target_url)
+                    raise http_error(response, target_url)
 
                 parsed = _parse_content_range(response.headers.get("content-range"))
                 if parsed is None or parsed[:2] != (range_start, chunk.end_byte):
@@ -986,7 +1099,7 @@ class DownloadEngine:
                 if buffered:
                     await asyncio.to_thread(writer.write_at, buffer_start, b"".join(buffer))
         except httpx.HTTPError as err:
-            raise _transport_error(err, target_url) from err
+            raise transport_error(err, target_url) from err
 
         received = offset - chunk.start_byte
         if received != chunk.size:
@@ -1060,8 +1173,7 @@ class DownloadEngine:
         state_path: Path,
         writer: SparseFileWriter,
     ) -> DownloadResult:
-        await asyncio.to_thread(writer.sync)
-        writer.close()
+        await settle_in_thread(self._sync_and_close, writer)
         # The last line of defence, whatever produced the plan: without an
         # expected hash nothing below would notice a missing range.
         if not _is_complete(state):
@@ -1090,11 +1202,7 @@ class DownloadEngine:
                 verified = True
 
         os.replace(part_path, output)
-        self._state_manager.delete(state_path)
-        try:
-            state_path.parent.rmdir()  # only succeeds when no other session uses it
-        except OSError as exc:
-            logger.debug("download.cleanup_state_dir_failed", path=str(state_path.parent), error=str(exc))
+        self._remove_state(state_path)
         state.status = DownloadStatus.COMPLETE
         self._emit_progress(force=True)
 
@@ -1115,6 +1223,15 @@ class DownloadEngine:
         )
 
     # ── Helpers ────────────────────────────────────────────────────────────
+
+    def _remove_state(self, state_path: Path) -> None:
+        self._state_manager.delete(state_path)
+        try:
+            state_path.parent.rmdir()  # only succeeds when no other session uses it
+        except FileNotFoundError:
+            pass  # a single stream usually has no earlier session to clean up
+        except OSError as exc:
+            logger.debug("download.cleanup_state_dir_failed", path=str(state_path.parent), error=str(exc))
 
     def _build_client(self) -> httpx.AsyncClient:
         cfg = self._config
@@ -1139,11 +1256,6 @@ class DownloadEngine:
             # not a compressed encoding of them.
             headers={"User-Agent": cfg.user_agent, "Accept-Encoding": "identity"},
         )
-
-    async def _stop_workers(self, workers: list[asyncio.Task[None]]) -> None:
-        for worker in workers:
-            worker.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
 
     def _refill_queue(self, queue: "asyncio.Queue[ChunkState]", state: DownloadState) -> bool:
         """
@@ -1211,7 +1323,9 @@ class DownloadEngine:
                 return
             self._chunks_since_checkpoint = 0
             self._last_checkpoint_at = time.monotonic()
-            await asyncio.to_thread(self._checkpoint_sync, state, state_path, writer)
+            # Never abandoned: a save that outlived the session could bring back a
+            # state file that was removed, or overwrite that of the next session.
+            await settle_in_thread(self._checkpoint_sync, state, state_path, writer)
 
     def _checkpoint_sync(
         self,
@@ -1223,21 +1337,37 @@ class DownloadEngine:
         writer.sync()
         self._state_manager.save(state, state_path)
 
-    def _checkpoint_interrupted(
+    async def _wind_down(
         self,
+        workers: list[asyncio.Task[None]],
         state: DownloadState,
         state_path: Path,
         writer: SparseFileWriter,
         status: DownloadStatus = DownloadStatus.CANCELLED,
     ) -> None:
+        """
+        Stop the workers, then close the file and save the state for a resume.
+
+        Writes that the cancelled workers left running in threads are waited for
+        by ``writer.close()``; those not yet started fail on the closed writer.
+        """
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
         for chunk in state.chunks:
             if chunk.status in (ChunkStatus.IN_PROGRESS, ChunkStatus.DOWNLOADING, ChunkStatus.FAILED):
                 chunk.status = ChunkStatus.PENDING
         state.status = status
-        writer.sync()
-        writer.close()
-        self._state_manager.save(state, state_path)
+        await asyncio.to_thread(self._sync_and_close, writer)
+        await asyncio.to_thread(self._state_manager.save, state, state_path)
         logger.info("download.checkpoint", state_file=str(state_path), status=status.value)
+
+    @staticmethod
+    def _sync_and_close(writer: SparseFileWriter) -> None:
+        try:
+            writer.sync()  # unlike close(), reports a failure
+        finally:
+            writer.close()
 
     def _revalidate_chunks(self, state: DownloadState, writer: SparseFileWriter) -> None:
         """Re-hash chunks the state file calls complete; only matching ones are kept."""
@@ -1298,9 +1428,17 @@ class DownloadEngine:
         self._last_emit = 0.0
         self._last_emit_bytes = 0
         self._state = None
+        self._download_id = ""
+        self._stream_status = None
 
     def _emit_progress(self, force: bool = False) -> None:
-        if self._progress_callback is None or self._state is None:
+        if self._progress_callback is None:
+            return
+        if self._stream_status is not None:
+            statuses = [self._stream_status]
+        elif self._state is not None:
+            statuses = [c.status for c in self._state.chunks]
+        else:
             return
         now = time.monotonic()
         if not force and now - self._last_emit < self._config.progress_update_interval_seconds:
@@ -1314,27 +1452,32 @@ class DownloadEngine:
             fetched / elapsed if elapsed > 0 else 0.0
         )
         average_speed = fetched / elapsed if elapsed > 0 else 0.0
-        remaining = self._total_bytes - downloaded
+        total = self._total_bytes
+        percentage: Optional[float] = None
+        eta: Optional[float] = None
+        if total is not None:
+            percentage = 100.0 * downloaded / total if total else 100.0
+            eta = (total - downloaded) / average_speed if average_speed > 0 else None
         self._last_emit = now
         self._last_emit_bytes = downloaded
 
-        chunks = self._state.chunks
         self._progress_callback(
             ProgressReport(
-                download_id=self._state.download_id,
+                download_id=self._download_id,
                 timestamp=datetime.now(timezone.utc),
-                total_bytes=self._total_bytes,
+                total_bytes=total,
                 downloaded_bytes=downloaded,
-                percentage=100.0 * downloaded / self._total_bytes if self._total_bytes else 100.0,
-                total_chunks=len(chunks),
-                chunks_complete=sum(1 for c in chunks if c.status.is_successful),
-                chunks_in_progress=sum(1 for c in chunks if c.status == ChunkStatus.IN_PROGRESS),
-                chunks_failed=sum(1 for c in chunks if c.status in (ChunkStatus.FAILED, ChunkStatus.ABANDONED)),
-                chunks_pending=sum(1 for c in chunks if c.status == ChunkStatus.PENDING),
-                current_speed_bps=current_speed,
+                percentage=percentage,
+                total_chunks=len(statuses),
+                chunks_complete=sum(1 for s in statuses if s.is_successful),
+                chunks_in_progress=statuses.count(ChunkStatus.IN_PROGRESS),
+                chunks_failed=statuses.count(ChunkStatus.FAILED) + statuses.count(ChunkStatus.ABANDONED),
+                chunks_pending=statuses.count(ChunkStatus.PENDING),
+                # A retry gives bytes back, which is not a negative speed.
+                current_speed_bps=max(0.0, current_speed),
                 average_speed_bps=average_speed,
                 elapsed_seconds=elapsed,
-                estimated_remaining_seconds=remaining / average_speed if average_speed > 0 else None,
+                estimated_remaining_seconds=eta,
                 active_workers=self._active_workers,
             )
         )

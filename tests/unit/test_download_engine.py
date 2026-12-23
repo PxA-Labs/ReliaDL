@@ -33,7 +33,6 @@ from reliadl.exceptions import (
     DownloadCancelledError,
     FileHashMismatchError,
     PreconditionFailedError,
-    RangeNotSupportedError,
 )
 from reliadl.models import ChunkStatus, DownloadConfig, DownloadStatus, ProgressReport
 from reliadl.state_manager import StateManager
@@ -235,11 +234,11 @@ class TestDownload(DownloadEngineTestBase):
         await DownloadEngine(_config()).download(self.server.url, self.output)
         self.assertEqual(self.output.read_bytes(), self.payload)
 
-    async def test_server_without_ranges_is_rejected(self) -> None:
+    async def test_server_without_ranges_is_streamed(self) -> None:
         self.server.ranges = False
-        with self.assertRaises(RangeNotSupportedError):
-            await DownloadEngine(_config()).download(self.server.url, self.output)
-        self.assertFalse(self.output.exists())
+        result = await DownloadEngine(_config()).download(self.server.url, self.output)
+        self.assertTrue(result.single_stream)
+        self.assertEqual(self.output.read_bytes(), self.payload)
 
     async def test_transient_server_error_is_retried(self) -> None:
         self.server.fail_once = {2 * MB: 503, 4 * MB: 429}
@@ -368,8 +367,9 @@ class TestCli(DownloadEngineTestBase):
         self.assertEqual(self.output.read_bytes(), self.payload)
 
     def test_download_command_reports_errors(self) -> None:
-        self.server.ranges = False
-        code, out = self._run("download", "--url", self.server.url, "-o", str(self.output))
+        code, out = self._run(
+            "download", "--url", self.server.url, "-o", str(self.output), "--sha256", "00" * 32
+        )
         self.assertEqual(code, 1)
         self.assertIn("[ERROR]", out)
 

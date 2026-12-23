@@ -105,8 +105,10 @@ ReliaDLError (base)
 
 | Error | Handling |
 |---|---|
-| HEAD request fails | Retry up to 3 times → fall back to blind download (unknown file size) |
-| Server doesn't support Range | Log warning, fall back to single-stream download |
+| HEAD answered with an error status | Probe with a one-byte range `GET`; if that shows no usable ranges, single-stream download. A connection failure or timeout during the probe ends the download |
+| Server doesn't support Range, or the file size is unknown | Log a warning, fall back to single-stream download (not resumable) |
+| Server advertises Range but answers with the whole file (200) | Single-stream download from zero if no chunk had completed; otherwise fail and keep the state file |
+| Range support is gone on `resume` | Fail with `RangeNotSupportedError`; the saved chunks are kept |
 | File changed during download (ETag mismatch) | Abort, restart with fresh state |
 | All workers fail simultaneously | Pause, retry all after backoff period |
 | Progress callback throws exception | Log warning, disable callback, continue download |
@@ -123,7 +125,17 @@ ReliaDLError (base)
 | Hash mismatch | Delete chunk file, mark FAILED, retry |
 | Chunk size mismatch | Treat as corruption, mark FAILED, retry |
 
-### 2.3 State Management
+### 2.3 Single-Stream Fallback
+
+| Error | Handling |
+|---|---|
+| Fewer bytes than `Content-Length` (or the manifest size), timeout, 429, 5xx | Discard, back off, retry from byte zero |
+| No length declared and the stream ends cleanly | Succeed, but report completeness as not confirmed unless a hash was checked |
+| Hash mismatch, HTTP 4xx (not 408/429), unrequested `Content-Encoding` | Fail without retrying |
+| Disk full | `DiskFullError`: before the transfer if the size is known, otherwise when a write fails |
+| Any failure or cancellation | Remove the `.part` file; an existing output file is left as it was |
+
+### 2.4 State Management
 
 | Error | Handling |
 |---|---|
@@ -132,7 +144,7 @@ ReliaDLError (base)
 | State file JSON parse error | Attempt recovery from backup state file |
 | State file version mismatch | Attempt migration; if impossible, error out |
 
-### 2.4 File Assembly
+### 2.5 File Assembly
 
 | Error | Handling |
 |---|---|
