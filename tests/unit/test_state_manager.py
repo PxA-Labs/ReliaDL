@@ -318,5 +318,75 @@ class TestRecoveryNeverLosesAGoodCopy(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.path.parent.iterdir()), ["f.state", "f.state.bak"])
 
 
+class TestWriteInPlace(unittest.TestCase):
+    """What save() may do when the atomic rename onto the primary fails."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "f.state"
+        self.backup = Path(tmp.name) / "f.state.bak"
+        self.state = DownloadState(
+            download_id="old", url="http://example.invalid/f",
+            target_path=str(Path(tmp.name) / "f"), file_size=10,
+        )
+        StateManager().save(self.state, self.path)
+        StateManager().save(self.state, self.path)
+        self.state.download_id = "new"
+
+    def rename_fails(self):  # type: ignore[no-untyped-def]
+        real = os.replace
+
+        def replace(source: object, destination: object) -> None:
+            if str(destination).endswith(".state"):
+                raise PermissionError("file in use")
+            real(source, destination)  # type: ignore[arg-type]
+
+        return mock.patch("reliadl.state_manager.os.replace", replace)
+
+    def saved(self, path: Path) -> str:
+        return StateManager().load(path, auto_recover=False).download_id
+
+    def assert_refused(self, manager: StateManager) -> None:
+        before = self.path.read_bytes()
+        with self.rename_fails(), self.assertRaises(StorageError):
+            manager.save(self.state, self.path)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_written_when_the_backup_was_just_taken_from_the_primary(self) -> None:
+        with self.rename_fails():
+            StateManager().save(self.state, self.path)
+        self.assertEqual((self.saved(self.path), self.saved(self.backup)), ("new", "old"))
+
+    def test_refused_when_the_backup_could_not_be_rotated(self) -> None:
+        with mock.patch("reliadl.state_manager.shutil.copy2", side_effect=OSError("full")):
+            self.assert_refused(StateManager())
+
+    def test_refused_when_backups_are_disabled(self) -> None:
+        self.assert_refused(StateManager(backup_enabled=False))
+
+    def test_written_over_an_unreadable_primary_beside_a_good_backup(self) -> None:
+        self.path.write_bytes(b"\x00\xff")
+        with self.rename_fails():
+            StateManager().save(self.state, self.path, rotate_backup=False)
+        self.assertEqual((self.saved(self.path), self.saved(self.backup)), ("new", "old"))
+
+    def test_refused_over_an_unreadable_primary_without_a_good_backup(self) -> None:
+        self.path.write_bytes(b"\x00\xff")
+        for content in (b"\x00", None):
+            with self.subTest(backup=content):
+                if content is None:
+                    self.backup.unlink()
+                else:
+                    self.backup.write_bytes(content)
+                self.assert_refused(StateManager())
+
+    def test_a_first_save_has_nothing_to_lose(self) -> None:
+        self.path.unlink()
+        with self.rename_fails():
+            StateManager().save(self.state, self.path)
+        self.assertEqual(self.saved(self.path), "new")
+
+
 if __name__ == "__main__":
     unittest.main()

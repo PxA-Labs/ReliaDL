@@ -93,10 +93,18 @@ def _not_regular(path: Path) -> StorageError:
 
 
 def blocked_directory(directory: Path) -> Optional[StorageError]:
-    """The error if something that is not a directory has the state directory's name."""
-    if os.path.lexists(directory) and not directory.is_dir():  # or a dangling link
-        return StorageError(f"{directory} is not a directory; remove it", path=str(directory))
-    return None
+    """The error if the state directory's name is taken, or leads somewhere we may not look."""
+    if not os.path.lexists(directory):
+        return None
+    # os.stat, because is_dir() raises or answers False depending on the version.
+    try:
+        if stat.S_ISDIR(os.stat(directory).st_mode):
+            return None
+    except (FileNotFoundError, NotADirectoryError):
+        pass  # a dangling link
+    except OSError as err:
+        return StorageError(f"Cannot open {directory}: {err}", path=str(directory), cause=err)
+    return StorageError(f"{directory} is not a directory; remove it", path=str(directory))
 
 
 def _open(path: Path) -> tuple[int, bool]:

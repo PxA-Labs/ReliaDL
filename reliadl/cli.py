@@ -59,6 +59,7 @@ from reliadl.progress_display import ProgressDisplay, create_progress_display
 from reliadl.scheduling import SchedulingPolicy, alternative_mirrors
 from reliadl.session_commands import MALFORMED, load_state_readonly, run_clean, run_status, state_report
 from reliadl.session_lock import blocked_directory
+from reliadl.state_manager import is_state_file
 
 logger = get_logger("reliadl.cli")
 
@@ -254,7 +255,11 @@ def run_inspect_state(args: argparse.Namespace) -> int:
         target_path.suffix.lower() == ".cgmanifest" or "manifest" in name
     )
     backup_path = target_path.with_name(f"{target_path.name}.bak")
-    if not target_path.exists() and (is_manifest or not backup_path.is_file()):
+    try:
+        missing = not is_state_file(target_path) and (is_manifest or not is_state_file(backup_path))
+    except StorageError as err:
+        return fail(err.message)
+    if missing:
         blocked = blocked_directory(target_path.parent)
         if blocked:
             return fail(blocked.message)
@@ -923,7 +928,12 @@ def run_download(args: argparse.Namespace) -> int:
 def run_resume(args: argparse.Namespace) -> int:
     """Resume an interrupted download from state file."""
     state_file = Path(args.state_file)
-    if not state_file.exists():
+    try:
+        found = is_state_file(state_file)
+    except StorageError as err:
+        print(f"[ERROR] {err.message}")
+        return 1
+    if not found:
         blocked = blocked_directory(state_file.parent)
         print(f"[ERROR] {blocked.message if blocked else f'State file not found: {state_file}'}")
         return 1

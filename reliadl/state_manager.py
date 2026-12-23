@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import threading
 import uuid
 from pathlib import Path
@@ -31,6 +32,21 @@ logger = get_logger(__name__)
 # Owner read/write only (POSIX 0600)
 STATE_FILE_PERMISSIONS = 0o600
 CHUNK_FILE_PERMISSIONS = 0o600
+
+
+def is_state_file(path: Path) -> bool:
+    """
+    Whether ``path`` is a file, raising StorageError if that may not be seen.
+
+    ``Path.is_file`` raises a bare PermissionError there, or from Python 3.14
+    answers False, which would report a saved session as missing.
+    """
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as err:
+        raise StorageError(f"Failed to read state file {path}: {err}", path=str(path), cause=err) from err
 
 
 class StateManager:
@@ -136,14 +152,22 @@ class StateManager:
                 logger.debug("state.chmod_failed", path=str(tmp_path), error=str(exc))
 
             # 3. Back up the state about to be replaced
-            if rotate_backup and self.backup_enabled and path.is_file():
-                self._rotate_backup(path, bak_path)
+            rotated = (
+                rotate_backup
+                and self.backup_enabled
+                and path.is_file()
+                and self._rotate_backup(path, bak_path)
+            )
 
             # 4. Atomically replace temp file into target path
             try:
                 os.replace(tmp_path, path)
             except OSError:
-                # Fall back to write-in-place if cross-device or atomic replace fails
+                # Fall back to write-in-place if cross-device or atomic replace
+                # fails. That truncates the primary first, so only when doing so
+                # cannot cost the last good copy.
+                if not (rotated or self._safe_to_truncate(path, bak_path)):
+                    raise
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(json_data)
                     f.flush()
@@ -183,7 +207,20 @@ class StateManager:
                 except OSError:
                     pass
 
-    def _rotate_backup(self, path: Path, bak_path: Path) -> None:
+    def _safe_to_truncate(self, path: Path, bak_path: Path) -> bool:
+        """True if losing what the primary holds cannot lose a saved session."""
+        if not path.exists():
+            return True
+        return not self._readable(path) and self._readable(bak_path)
+
+    def _readable(self, path: Path) -> bool:
+        try:
+            self._load_file(path)
+        except Exception:
+            return False
+        return True
+
+    def _rotate_backup(self, path: Path, bak_path: Path) -> bool:
         """
         Copy a readable primary over the backup, never losing the backup on the way.
 
@@ -201,8 +238,10 @@ class StateManager:
             except OSError:
                 pass
             os.replace(staged, bak_path)
+            return True
         except Exception as exc:  # the old backup stays; the save itself goes on
             logger.warning("state.backup_not_rotated", backup_file=str(bak_path), error=str(exc))
+            return False
         finally:
             try:
                 staged.unlink(missing_ok=True)
@@ -224,8 +263,8 @@ class StateManager:
         bak_path = path.parent / f"{path.name}.bak"
 
         # Check if primary exists
-        if not path.is_file():
-            if auto_recover and bak_path.is_file():
+        if not is_state_file(path):
+            if auto_recover and is_state_file(bak_path):
                 # Attempt restore from backup
                 try:
                     return self._load_file(bak_path)
@@ -240,7 +279,7 @@ class StateManager:
         try:
             return self._load_file(path)
         except StateCorruptedError as primary_err:
-            if not (auto_recover and bak_path.is_file()):
+            if not (auto_recover and is_state_file(bak_path)):
                 raise
             try:
                 state = self._load_file(bak_path)
@@ -288,7 +327,7 @@ class StateManager:
         except (StateNotFoundError, StateCorruptedError) as primary_error:
             resolved = Path(state_path).resolve()
             backup_path = resolved.with_name(f"{resolved.name}.bak")
-            if backup_path.is_file():
+            if is_state_file(backup_path):
                 try:
                     return self.load(backup_path, auto_recover=False), True
                 except StateCorruptedError:

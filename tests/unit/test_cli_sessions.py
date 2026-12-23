@@ -7,6 +7,7 @@ running-download tests use a real engine against a local server.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import os
 import socket
@@ -22,6 +23,7 @@ from unittest import mock
 from reliadl import download_engine
 from reliadl.cli import main
 from reliadl.download_engine import DownloadEngine
+from reliadl.exceptions import StorageError
 from reliadl.models import ChunkState, ChunkStatus, DownloadState, DownloadStatus, ProgressReport
 from reliadl.state_manager import StateManager
 from tests.unit.test_download_engine import DownloadEngineTestBase, _config
@@ -390,6 +392,51 @@ class TestStateDirectoryIsAFile(SessionTestBase):
                 self.assertEqual(code, 1, out)
                 self.assertIn(".ReliaDL is not a directory; remove it", out)
                 self.assertEqual(blocker.read_text(), "not a directory")
+
+
+@unittest.skipUnless(POSIX and os.geteuid() != 0, "needs permissions that are enforced")
+class TestStateDirectoryMayNotBeOpened(SessionTestBase):
+    def refuse(self, directory: Path) -> None:
+        directory.chmod(0)
+        self.addCleanup(directory.chmod, 0o700)
+
+    def commands(self) -> list[list[str]]:
+        state = self.target.parent / ".ReliaDL" / f"{self.target.name}.state"
+        return [
+            ["resume", "--state-file", str(state)],
+            ["inspect-state", "--state-file", str(state)],
+            ["status", str(self.target)],
+            ["status", str(self.target.parent)],
+            ["clean", str(self.target), "--yes"],
+            ["download", "--url", "http://127.0.0.1:9/f", "--output", str(self.target)],
+        ]
+
+    def assert_all_report_an_error(self, commands: list[list[str]]) -> None:
+        for argv in commands:
+            with self.subTest(argv=argv[0], path=argv[-1][-12:]):
+                code, out = run_cli(*argv)  # an uncaught exception fails here
+                self.assertEqual(code, 1, out)
+                self.assertIn("[ERROR]", out)
+                self.assertIn(".ReliaDL", out)
+
+    def test_a_state_directory_without_permissions(self) -> None:
+        save_session(self.target)
+        self.refuse(self.target.parent / ".ReliaDL")
+        # Listing a directory that may not be read finds nothing rather than failing.
+        self.assert_all_report_an_error([c for c in self.commands() if c[-1] != str(self.target.parent)])
+
+    def test_a_link_into_a_directory_that_may_not_be_entered(self) -> None:
+        private = self.target.parent / "private"
+        (private / "state").mkdir(parents=True)
+        (self.target.parent / ".ReliaDL").symlink_to(private / "state")
+        self.refuse(private)
+        self.assert_all_report_an_error(self.commands())
+
+    def test_resume_raises_the_usual_error(self) -> None:
+        state = save_session(self.target)
+        self.refuse(state.parent)
+        with self.assertRaises(StorageError):
+            asyncio.run(DownloadEngine(_config()).resume(state))
 
 
 class TestCleanDuringADownload(DownloadEngineTestBase):
