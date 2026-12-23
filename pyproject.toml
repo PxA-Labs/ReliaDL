@@ -37,6 +37,8 @@ dependencies = [
 [project.optional-dependencies]
 http2 = ["httpx[http2]>=0.28.1"]
 socks = ["httpx[socks]>=0.28.1"]
+# Tracing over OTLP/HTTP; see docs/OBSERVABILITY.md.
+otel = ["opentelemetry-sdk>=1.27", "opentelemetry-exporter-otlp-proto-http>=1.27"]
 # The tools CI runs, so `pip install -e .[dev]` reproduces it locally.
 dev = [
     "build",
@@ -45,6 +47,7 @@ dev = [
     "pyinstaller",
     "pytest",
     "pytest-cov",
+    "reliadl[otel]",
     "ruff",
     "twine",
 ]

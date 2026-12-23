@@ -92,37 +92,72 @@ code performing the transfer; there is no `reliadl metrics` subcommand. See
 
 ## 3. OpenTelemetry (OTel) Distributed Tracing
 
-### 3.1 Trace Hierarchy
+### 3.1 Turning it on
 
-A complete ChunkGuard download produces a structured span hierarchy:
+Install the extra and name an OTLP collector in the standard environment variable:
 
-```
-[ Span: chunkguard.download ] (root)
-  │
-  ├── [ Span: chunkguard.metadata_fetch ] (HEAD request)
-  │
-  ├── [ Span: chunkguard.chunk_plan ] (Compute boundaries)
-  │
-  ├── [ Span: chunkguard.worker_pool ]
-  │     ├── [ Span: chunkguard.chunk_download (index=0) ]
-  │     │     ├── [ Span: http.range_get (bytes 0-8388607) ]
-  │     │     └── [ Span: hash.verify_stream ]
-  │     ├── [ Span: chunkguard.chunk_download (index=1) ]
-  │     └── [ Span: chunkguard.chunk_download (index=2) ]
-  │
-  ├── [ Span: chunkguard.assemble ] (Disk concatenation / sparse commit)
-  │
-  └── [ Span: chunkguard.whole_file_verify ] (Final SHA-256 pass)
+```bash
+pip install 'reliadl[otel]'
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
+    reliadl download --url https://example.com/file.iso --output file.iso
 ```
 
-### 3.2 Span Attributes Dictionary
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (a full URL, ending in `/v1/traces`) works
+too. Spans are sent over OTLP/HTTP (protobuf), normally port 4318; gRPC is not
+supported. The other standard `OTEL_*` variables that the OpenTelemetry SDK and
+this exporter read (headers, timeout, sampler, `OTEL_SERVICE_NAME`, which
+defaults to `reliadl`) apply as usual. The `telemetry.tracing` keys in the
+configuration file are not read.
 
-* `chunkguard.download_id`: UUIDv4 of the download session
-* `chunkguard.file_size_bytes`: Total byte size of the target resource
-* `chunkguard.chunk_index`: Zero-based index of the specific chunk
-* `chunkguard.byte_range`: String range (e.g. `bytes=8388608-16777215`)
-* `chunkguard.sha256_computed`: Computed 64-character hex digest
-* `chunkguard.retry_count`: Attempt number for the given chunk
+A library caller can instead pass `tracer_provider=` or `tracer=` to
+`DownloadEngine`, and then owns flushing and shutting it down. ReliaDL never
+installs a global tracer provider. If the application has an active span,
+`download.session` becomes its child.
+
+Without an endpoint or a passed tracer, OpenTelemetry is not imported and nothing
+is traced. With an endpoint but without the extra, one warning is logged and the
+download carries on.
+
+### 3.2 Collector problems
+
+Spans are exported in the background. At the end of each download ReliaDL waits
+at most **2 seconds** for the rest to be sent, so an unreachable or slow
+collector adds up to 2 seconds per download, logs `tracing.flush_timeout`, and
+spans not sent by then may be lost. The exporter's own error messages are limited
+to one a minute. A very large download can also outrun the SDK's span queue
+(`OTEL_BSP_MAX_QUEUE_SIZE`), which drops spans.
+
+### 3.3 Span hierarchy
+
+```
+download.session                 one download() or resume() call
+  └── download.worker            one per parallel worker
+        └── download.chunk       one per attempt at a chunk
+              └── storage.write  one per buffered write to the .part file
+```
+
+A retried chunk has one `download.chunk` span per attempt. A single-stream
+download (server without byte ranges) has one worker, and one chunk span per
+attempt covering the whole file. The probe request has no span of its own.
+`storage.write` includes the wait for a free thread.
+
+### 3.4 Attributes and status
+
+| Span | Attributes |
+|---|---|
+| `download.session` | `server.address`, `reliadl.download.id`, `reliadl.download.mode` (`parallel` or `single-stream`), `reliadl.download.resumed`, `reliadl.file.size`, `reliadl.file.hash_verification` |
+| `download.worker` | `reliadl.worker.index` |
+| `download.chunk` | `reliadl.chunk.index`, `reliadl.chunk.byte_range` (`first-last`), `reliadl.chunk.attempt`, `server.address` (the host asked, which changes with the mirror), `http.response.status_code`, `reliadl.chunk.hash_verification` |
+| `storage.write` | `reliadl.write.offset`, `reliadl.write.bytes` |
+
+`hash_verification` is `passed`, `failed` or `not_checked`. A chunk is checked
+only when a manifest gives its digest; a single stream is checked as a whole file,
+on the session span. A span ends with status OK, or ERROR with the exception type
+as description and `error.type`. A cancelled span is ERROR with description
+`cancelled` and `reliadl.cancelled=true`.
+
+Spans carry host names only: never a URL, its path, query, fragment or
+credentials, and never an error message, which could quote them.
 
 ---
 

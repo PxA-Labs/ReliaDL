@@ -9,7 +9,9 @@ not be looked at up to Python 3.13 and answer False from 3.14. Taken for
 from __future__ import annotations
 
 import os
+import shlex
 import stat
+import subprocess
 from pathlib import Path
 from typing import Optional
 
@@ -43,3 +45,10 @@ def is_file(path: Path) -> bool:
 def is_dir(path: Path) -> bool:
     found = stat_if_present(path)
     return found is not None and stat.S_ISDIR(found.st_mode)
+
+
+def resume_command(state_path: Path) -> str:
+    """The command that resumes ``state_path``, quoted so that it can be pasted."""
+    # cmd.exe takes single quotes literally, so shlex does not work there.
+    quote = (lambda arg: subprocess.list2cmdline([arg])) if os.name == "nt" else shlex.quote
+    return f"reliadl resume --state-file {quote(str(state_path))}"

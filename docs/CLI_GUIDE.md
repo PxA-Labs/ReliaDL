@@ -112,6 +112,8 @@ The same settings coming from a configuration file or the Python API may be shar
 
 The former `--adachunk` and `--whittle` flags are rejected with the name of their replacement.
 
+**Tracing**: with the `otel` extra installed (`pip install 'reliadl[otel]'`), `download` and `resume` send OpenTelemetry spans to the collector named by `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (OTLP/HTTP). An unreachable collector adds at most 2 seconds to the end of a download. See [OBSERVABILITY.md](OBSERVABILITY.md) section 3.
+
 ---
 
 ### 3.2 `resume` — Resume Interrupted Session

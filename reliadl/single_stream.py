@@ -35,6 +35,7 @@ from reliadl.http_errors import encoding_refusal, http_error, parse_int, transpo
 from reliadl.logger import get_logger
 from reliadl.models import DownloadConfig
 from reliadl.settle import settle_in_thread
+from reliadl.telemetry.tracing import NO_SPAN, Span, host_of
 
 logger = get_logger("reliadl.single_stream")
 
@@ -69,6 +70,7 @@ class SingleStreamFetch:
         self._on_open = on_open
         self._on_progress = on_progress
         self._owns_part = False
+        self.span: Span = NO_SPAN  # the worker span, set by whoever traces the run
         self.total: Optional[int] = None  # None: nobody declared a length
         self.received = 0
         self.retries = 0
@@ -119,15 +121,27 @@ class SingleStreamFetch:
 
     async def _attempt(self) -> None:
         self.received = 0
-        try:
-            # The original URL, not the one the probe was redirected to: a
-            # redirect target may be a signed address that expires between tries.
-            async with self._client.stream("GET", self._url) as response:
-                self.total = self._accept(response)
-                with self._open_part() as part:
-                    await self._receive(response, part)
-        except httpx.HTTPError as err:
-            raise transport_error(err, self._url) from err
+        attributes = {
+            "reliadl.chunk.index": 0,
+            "reliadl.chunk.attempt": self.retries + 1,
+            "server.address": host_of(self._url),
+        }
+        with self.span.child("download.chunk", attributes) as span:
+            try:
+                # The original URL, not the one the probe was redirected to: a
+                # redirect target may be a signed address that expires between tries.
+                async with self._client.stream("GET", self._url) as response:
+                    span.set({"http.response.status_code": response.status_code})
+                    self.total = self._accept(response)
+                    with self._open_part() as part:
+                        await self._receive(response, part, span)
+            except httpx.HTTPError as err:
+                raise transport_error(err, self._url) from err
+            finally:
+                # Without a declared length, the range is what arrived.
+                length = self.total or self.received
+                if length:
+                    span.set({"reliadl.chunk.byte_range": f"0-{length - 1}"})
 
     def _accept(self, response: httpx.Response) -> Optional[int]:
         """Check that the reply is the plain file, and return its length if known."""
@@ -189,7 +203,7 @@ class SingleStreamFetch:
             raise
         return part
 
-    async def _receive(self, response: httpx.Response, part: IO[bytes]) -> None:
+    async def _receive(self, response: httpx.Response, part: IO[bytes], span: Span) -> None:
         hashers = {name: StreamingHashVerifier(name) for name in self._algorithms}
         threshold = max(4096, self._config.write_buffer_bytes)
         buffer: list[bytes] = []
@@ -210,7 +224,7 @@ class SingleStreamFetch:
             buffered += len(data)
             self.received += len(data)
             if buffered >= threshold:
-                await self._store(_write, part, b"".join(buffer))
+                await self._write_block(span, part, b"".join(buffer))
                 buffer.clear()
                 buffered = 0
             self._on_progress(self.received)
@@ -219,9 +233,17 @@ class SingleStreamFetch:
                 f"Transfer from {self._url} truncated: received {self.received} of {self.total} bytes",
                 url=self._url,
             )
-        await self._store(_write, part, b"".join(buffer))
+        await self._write_block(span, part, b"".join(buffer))
         await self._store(os.fsync, part.fileno())
         self.digests = {name: hasher.hexdigest() for name, hasher in hashers.items()}
+
+    async def _write_block(self, span: Span, part: IO[bytes], data: bytes) -> None:
+        """Append ``data``, the last bytes received."""
+        if not data:
+            return
+        attributes = {"reliadl.write.offset": self.received - len(data), "reliadl.write.bytes": len(data)}
+        with span.child("storage.write", attributes):
+            await self._store(_write, part, data)
 
     async def _store(self, func: Callable[..., Any], *args: Any) -> None:
         try:
