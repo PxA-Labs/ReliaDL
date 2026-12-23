@@ -250,6 +250,13 @@ class StateManager:
         try:
             with open(file_path, "r", encoding="utf-8") as f:
                 content = f.read().strip()
+        except UnicodeDecodeError as e:
+            # Binary damage is corruption like any other, so backup recovery applies.
+            raise StateCorruptedError(
+                f"State file is not valid UTF-8: {file_path}",
+                state_file=str(file_path),
+                details=str(e),
+            ) from e
         except OSError as e:
             raise StorageError(
                 f"Failed to read state file {file_path}: {e}",
