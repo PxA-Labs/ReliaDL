@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Concurrency-constrained chunk sizing, and real CI gates
 - Baseline comparison harness, and the pacing bug it exposed
 - **cli**: Make sub-block localization reachable from the command line
+- **telemetry**: Trace downloads with OpenTelemetry
 
 ### Bug Fixes
 - **state**: Recovery from a damaged state file no longer overwrites the good backup, and continues even if the repair cannot be written
@@ -46,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Scope the PR placeholder check to our own source
 - Pin mypy to platform = linux so the check is deterministic
 - **bldcs**: Remove the bits/bytes factor of 8 from the loss term
+- **cli**: Quote the resume command that messages print
 
 ### Documentation
 - **release**: Add dedicated release log file and release log generator script
