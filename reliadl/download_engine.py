@@ -16,6 +16,7 @@ An origin that cannot serve ranges is fetched with one plain GET instead (see
 from __future__ import annotations
 
 import asyncio
+import errno
 import importlib.util
 import os
 import random
@@ -72,6 +73,7 @@ from reliadl.scheduling import (
     resolve_policy,
     single_stream_policy,
 )
+from reliadl.session_lock import lock_target_async
 from reliadl.settle import settle, settle_in_thread
 from reliadl.single_stream import SingleStreamFetch
 from reliadl.sparse_writer import SparseFileWriter
@@ -85,6 +87,19 @@ PART_SUFFIX = ".part"
 _REVALIDATE_READ_SIZE = 1024 * 1024
 
 ProgressCallback = Callable[[ProgressReport], None]
+
+
+# ProgressReport.chunk_map characters.
+_CHUNK_MARKS = {
+    ChunkStatus.PENDING: ".",
+    ChunkStatus.DOWNLOADING: ">",
+    ChunkStatus.IN_PROGRESS: ">",
+    ChunkStatus.VERIFYING: ">",
+    ChunkStatus.COMPLETE: "#",
+    ChunkStatus.COMPLETED: "#",
+    ChunkStatus.FAILED: "x",
+    ChunkStatus.ABANDONED: "x",
+}
 
 
 @dataclass(frozen=True)
@@ -271,8 +286,17 @@ class DownloadEngine:
         output_path: Union[str, Path],
         expected_hash: Optional[str] = None,
     ) -> DownloadResult:
-        """Download ``url`` to ``output_path``, starting a fresh session."""
+        """
+        Download ``url`` to ``output_path``, starting a fresh session.
+
+        Raises:
+            TargetBusyError: another session is working on ``output_path``.
+        """
         output = Path(output_path).resolve()
+        async with lock_target_async(output):
+            return await self._download(url, output, expected_hash)
+
+    async def _download(self, url: str, output: Path, expected_hash: Optional[str]) -> DownloadResult:
         part_path = output.with_name(output.name + PART_SUFFIX)
         expected = normalize_hash(expected_hash) if expected_hash else None
 
@@ -468,8 +492,19 @@ class DownloadEngine:
             await settle(asyncio.gather(task, return_exceptions=True))
 
     async def resume(self, state_path: Union[str, Path]) -> DownloadResult:
-        """Continue the session recorded in ``state_path``."""
+        """
+        Continue the session recorded in ``state_path``.
+
+        Raises:
+            TargetBusyError: another session is working on the same output.
+        """
         path = Path(state_path).resolve()
+        # Read without repairing anything until the target is this session's.
+        target = Path(self._state_manager.load_readonly(path)[0].target_path)
+        async with lock_target_async(target):
+            return await self._resume(path)
+
+    async def _resume(self, path: Path) -> DownloadResult:
         state = self._state_manager.load(path)
         self._shutdown.clear()
         part_path = Path(state.output_path or state.target_path + PART_SUFFIX)
@@ -1231,6 +1266,8 @@ class DownloadEngine:
         except FileNotFoundError:
             pass  # a single stream usually has no earlier session to clean up
         except OSError as exc:
+            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                return  # holds this session's lock file, or another session's files
             logger.debug("download.cleanup_state_dir_failed", path=str(state_path.parent), error=str(exc))
 
     def _build_client(self) -> httpx.AsyncClient:
@@ -1473,6 +1510,7 @@ class DownloadEngine:
                 chunks_in_progress=statuses.count(ChunkStatus.IN_PROGRESS),
                 chunks_failed=statuses.count(ChunkStatus.FAILED) + statuses.count(ChunkStatus.ABANDONED),
                 chunks_pending=statuses.count(ChunkStatus.PENDING),
+                chunk_map="".join(map(_CHUNK_MARKS.__getitem__, statuses)),
                 # A retry gives bytes back, which is not a negative speed.
                 current_speed_bps=max(0.0, current_speed),
                 average_speed_bps=average_speed,

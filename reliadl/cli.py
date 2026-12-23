@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -21,6 +22,8 @@ import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Sequence
+
+import structlog
 
 from reliadl._version import __version__
 from reliadl.adapters.proxy_adapter import ProxyConfig, ProxyTunnel
@@ -51,9 +54,10 @@ from reliadl.manifest import (
     private_key_to_pem,
     public_key_to_pem,
 )
-from reliadl.models import DownloadConfig, DownloadResult, DownloadState, ProgressReport
+from reliadl.models import DownloadConfig, DownloadResult
+from reliadl.progress_display import ProgressDisplay, create_progress_display
 from reliadl.scheduling import SchedulingPolicy, alternative_mirrors
-from reliadl.state_manager import StateManager
+from reliadl.session_commands import MALFORMED, load_state_readonly, run_clean, run_status, state_report
 
 logger = get_logger("reliadl.cli")
 
@@ -229,73 +233,6 @@ def run_probe(args: argparse.Namespace) -> int:
 # 3. Inspect State Command Implementation
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _load_state_for_inspection(state_path: Path) -> tuple[DownloadState, bool]:
-    """
-    Load a state file without writing anything, falling back to its backup.
-
-    ``StateManager.load`` with ``auto_recover`` repairs the primary file and
-    rotates the damaged one over the backup. A diagnostic must leave the
-    evidence as it found it, so each file is read with recovery switched off.
-
-    Returns:
-        The state, and whether it came from the backup.
-    """
-    manager = StateManager()
-    try:
-        return manager.load(state_path, auto_recover=False), False
-    except (StateNotFoundError, StateCorruptedError) as primary_error:
-        resolved = state_path.resolve()
-        backup_path = resolved.with_name(f"{resolved.name}.bak")
-        if backup_path.is_file():
-            try:
-                return manager.load(backup_path, auto_recover=False), True
-            except StateCorruptedError:
-                pass
-        # The primary's error is the more useful of the two.
-        raise primary_error
-
-
-def _state_report(state_path: Path, state: DownloadState, recovered: bool) -> dict[str, Any]:
-    """
-    Build the JSON-serializable report for a state file.
-
-    ``DownloadState`` does not validate field types, so the conversions here
-    double as the check that a parseable file is actually usable.
-    """
-    file_size = int(state.file_size)
-    if file_size < 0:
-        raise ValueError(f"file_size is negative: {file_size}")
-    statistics = state.statistics
-    bytes_total = int(statistics.bytes_total) if statistics is not None else 0
-    completed = state.completed_chunks
-
-    return {
-        "state_file": str(state_path),
-        "version": state.version,
-        "download_id": state.download_id,
-        "url": state.url,
-        "target_path": state.target_path,
-        "output_path": state.output_path,
-        "status": state.status.value,
-        "file_size": file_size,
-        "bytes_total": bytes_total if bytes_total > 0 else file_size,
-        # Counted from chunk status, which is what a resume goes by.
-        "bytes_downloaded": sum(c.size for c in completed),
-        "total_chunks": state.total_chunks,
-        "completed_chunks": len(completed),
-        "pending_chunks": len(state.pending_chunks),
-        "failed_chunks": len(state.failed_chunks),
-        "abandoned_chunks": len(state.abandoned_chunks),
-        "retry_count": sum(int(c.retries) for c in state.chunks),
-        "failures": [
-            {"chunk_index": c.index, "message": c.error} for c in state.chunks if c.error
-        ],
-        "created_at": state.created_at.isoformat(sep=" "),
-        "updated_at": state.updated_at.isoformat(sep=" "),
-        "recovered_from_backup": recovered,
-    }
-
-
 def run_inspect_state(args: argparse.Namespace) -> int:
     """
     Inspect, audit, and diagnose .state checkpoint files or .cgmanifest catalogs
@@ -319,14 +256,11 @@ def run_inspect_state(args: argparse.Namespace) -> int:
     if not target_path.exists() and (is_manifest or not backup_path.is_file()):
         return fail(f"Specified state file or manifest does not exist: {target_path}")
 
-    # What a damaged or foreign file raises while being parsed or summarised.
-    malformed = (AttributeError, KeyError, TypeError, ValueError)
-
     # Inspect Manifest (.cgmanifest / .json)
     if is_manifest:
         try:
             manifest = load_manifest(target_path)
-        except (ReliaDLError, *malformed) as e:
+        except (ReliaDLError, *MALFORMED) as e:
             return fail(f"Failed to parse manifest {target_path}: {e}")
 
         if as_json:
@@ -351,15 +285,15 @@ def run_inspect_state(args: argparse.Namespace) -> int:
 
     # Inspect Download State (.state)
     try:
-        state, recovered = _load_state_for_inspection(target_path)
-        data = _state_report(target_path, state, recovered)
+        state, recovered = load_state_readonly(target_path)
+        data = state_report(target_path, state, recovered)
     except StateNotFoundError:
         return fail(f"State file not found and no usable backup exists: {target_path}")
     except StateCorruptedError as e:
         return fail(f"State file is corrupted or incompatible: {e}")
     except StorageError as e:
         return fail(f"Unable to read state file: {e}")
-    except malformed as e:
+    except MALFORMED as e:
         return fail(f"State file is incompatible with this ReliaDL version: {target_path}: {e}")
 
     if as_json:
@@ -728,30 +662,31 @@ def run_top(args: argparse.Namespace) -> int:
 
     url = f"http://localhost:{port}/metrics"
 
-    def fetch_and_print() -> None:
+    def fetch_and_print() -> bool:
+        """Print what the server reports; say so, and nothing else, if it does not answer."""
+        stamp = time.strftime("%H:%M:%S")
         try:
             req = urllib.request.Request(url, headers={"User-Agent": f"ReliaDL-Top/{__version__}"})
             with urllib.request.urlopen(req, timeout=3.0) as resp:
                 content = resp.read().decode("utf-8", errors="ignore")
-                lines = [line for line in content.splitlines() if not line.startswith("#") and line.strip()]
+        except urllib.error.HTTPError as err:
+            print(f"[{stamp}] No metrics: {url} answered HTTP {err.code}.")
+            return False
+        except (OSError, http.client.HTTPException) as err:  # URLError is an OSError
+            print(f"[{stamp}] Metrics server offline at {url} ({getattr(err, 'reason', err)}).")
+            return False
+        lines = [line for line in content.splitlines() if not line.startswith("#") and line.strip()]
+        print(f"[{stamp}] Active Telemetry Metrics Snapshot ({len(lines)} metrics):")
+        print("----------------------------------------------------------------------")
+        for line in lines[:15]:
+            print(f"  {line}")
+        if len(lines) > 15:
+            print(f"  ... (+{len(lines) - 15} more telemetry counters)")
+        return True
 
-                print(f"[{time.strftime('%H:%M:%S')}] Active Telemetry Metrics Snapshot ({len(lines)} metrics):")
-                print("----------------------------------------------------------------------")
-                for line in lines[:15]:
-                    print(f"  {line}")
-                if len(lines) > 15:
-                    print(f"  ... (+{len(lines) - 15} more telemetry counters)")
-        except urllib.error.URLError:
-            # Fallback simulated metrics display if metrics server is offline
-            print(f"[{time.strftime('%H:%M:%S')}] Metrics Server offline at {url}.")
-            print("  Active Downloads      : 0")
-            print("  Aggregate Throughput  : 0.00 MB/s")
-            print("  Total Bytes Delivered : 0 bytes")
-            print("  Token Bucket Status   : 10.0 MB/s capacity")
-
-    fetch_and_print()
+    answered = fetch_and_print()
     if once:
-        return 0
+        return 0 if answered else 1
 
     print("\nPress Ctrl+C to stop real-time monitoring dashboard...")
     try:
@@ -890,29 +825,10 @@ def _print_policy(policy: SchedulingPolicy) -> None:
         print(f"[WARN] {warning}")
 
 
-def _print_progress(report: ProgressReport) -> None:
-    """Render a single self-overwriting progress line on an interactive stderr."""
-    eta = report.estimated_remaining_seconds
-    if report.total_bytes is None or report.percentage is None:
-        done = f"{format_size(report.downloaded_bytes)} (size unknown)"
-    else:
-        done = (
-            f"{report.percentage:6.2f}%  "
-            f"{format_size(report.downloaded_bytes)} / {format_size(report.total_bytes)}"
-        )
-    line = (
-        f"\r{done}  "
-        f"{format_size(int(report.current_speed_bps))}/s  "
-        f"chunks {report.chunks_complete}/{report.total_chunks}  "
-        f"ETA {f'{eta:.0f}s' if eta is not None else '--'}   "
-    )
-    sys.stderr.write(line)
-    sys.stderr.flush()
-
-
 def _run_engine_session(
     engine: DownloadEngine,
     session: Callable[[], Awaitable[DownloadResult]],
+    display: ProgressDisplay,
 ) -> int:
     """Run a download session, turning SIGINT/SIGTERM into a checkpointed stop."""
 
@@ -934,7 +850,9 @@ def _run_engine_session(
                 loop.remove_signal_handler(sig)
 
     try:
-        result = asyncio.run(runner())
+        # Closed before any message below is printed, however the session ends.
+        with display:
+            result = asyncio.run(runner())
     except DownloadCancelledError as err:
         print(f"\n[INFO] {err.message}")
         return 130
@@ -948,9 +866,6 @@ def _run_engine_session(
     except ReliaDLError as err:
         print(f"\n[ERROR] {err.message}")
         return 1
-    finally:
-        if sys.stderr.isatty():
-            sys.stderr.write("\n")
 
     print(f"[SUCCESS] Saved {format_size(result.file_size)} to: {result.output_path}")
     if result.file_hash:
@@ -986,12 +901,11 @@ def run_download(args: argparse.Namespace) -> int:
         print(f"[ERROR] {conflict}")
         return 1
 
-    engine = DownloadEngine(
-        config,
-        progress_callback=_print_progress if sys.stderr.isatty() else None,
-        policy_callback=_print_policy,
+    display = create_progress_display()
+    engine = DownloadEngine(config, progress_callback=display.update, policy_callback=_print_policy)
+    return _run_engine_session(
+        engine, lambda: engine.download(url, output, expected_hash=args.expected_hash), display
     )
-    return _run_engine_session(engine, lambda: engine.download(url, output, expected_hash=args.expected_hash))
 
 
 def run_resume(args: argparse.Namespace) -> int:
@@ -1013,12 +927,9 @@ def run_resume(args: argparse.Namespace) -> int:
         if args.chunk_size is not None and (policy.layout_final or not policy.adaptive_chunks):
             print("[WARN] --chunk-size has no effect: the chunk layout in the state file is kept.")
 
-    engine = DownloadEngine(
-        config,
-        progress_callback=_print_progress if sys.stderr.isatty() else None,
-        policy_callback=report,
-    )
-    return _run_engine_session(engine, lambda: engine.resume(state_file))
+    display = create_progress_display()
+    engine = DownloadEngine(config, progress_callback=display.update, policy_callback=report)
+    return _run_engine_session(engine, lambda: engine.resume(state_file), display)
 
 
 def run_verify(args: argparse.Namespace) -> int:
@@ -1184,9 +1095,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe.add_argument("--timeout", default=10.0, type=float, help="Probe timeout in seconds")
 
     # 3. inspect-state
-    p_insp = subparsers.add_parser("inspect-state", help="Inspect .state checkpoint files or .cgmanifest catalogs")
+    p_insp = subparsers.add_parser(
+        "inspect-state", help="Full diagnostic report of one .state file or .cgmanifest catalog"
+    )
     p_insp.add_argument("--state-file", required=True, help="Path to .state or .cgmanifest file")
     p_insp.add_argument("--json", action="store_true", help="Output diagnostic report in JSON format")
+
+    p_status = subparsers.add_parser(
+        "status",
+        help="Short summary of saved download sessions, by output file or directory",
+        description="Short, read-only summary of a download's saved session, or of every session "
+        "saved for files in a directory. For the full report on a state file use inspect-state.",
+    )
+    p_status.add_argument("path", nargs="?", default=".", help="Output file or directory (default: .)")
+
+    p_clean = subparsers.add_parser(
+        "clean",
+        help="Remove an abandoned download's state and .part files (dry run without --yes)",
+        description="Remove the state file, its backup and the .part file of one download. The "
+        "finished output is never touched. Without --yes it only lists what would be removed.",
+    )
+    p_clean.add_argument("target", help="Output file of the download, as given to --output")
+    p_clean.add_argument("--yes", action="store_true", help="Delete; the default is a dry run")
 
     # 4. doctor
     subparsers.add_parser("doctor", help="Audit local system environment and storage capabilities")
@@ -1205,6 +1135,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _plain_logs_unless_color_terminal() -> None:
+    """structlog's default renderer writes colour codes even into pipes and dumb terminals."""
+    if structlog.is_configured():
+        return
+    dumb = os.environ.get("TERM", "").lower() in ("dumb", "unknown")
+    if sys.stdout.isatty() and not dumb and not os.environ.get("NO_COLOR"):
+        return
+    processors = structlog.get_config()["processors"][:-1]
+    structlog.configure(processors=[*processors, structlog.dev.ConsoleRenderer(colors=False)])
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
@@ -1216,6 +1157,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # Unconfigured structlog prints to stdout, which would corrupt the JSON.
         # Configuring it routes records to stderr.
         configure_logger(level="WARNING")
+    elif args.command in ("download", "resume"):
+        _plain_logs_unless_color_terminal()
 
     if not args.command:
         parser.print_help()
@@ -1228,6 +1171,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "benchmark": run_benchmark,
         "probe": run_probe,
         "inspect-state": run_inspect_state,
+        "status": run_status,
+        "clean": run_clean,
         "manifest": run_manifest,
         "doctor": run_doctor,
         "top": run_top,
