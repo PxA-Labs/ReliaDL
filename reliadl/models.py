@@ -437,9 +437,23 @@ class DownloadState:
                 (chunk.computed_hash, optional_text),
                 (chunk.expected_hash, optional_text),
             ]
+        if self.scheduling is not None:
+            expected.append((self.scheduling, dict))
+        if isinstance(self.scheduling, dict):  # resume reads each of these
+            mirrors = self.scheduling.get("mirrors", [])
+            expected += [
+                (mirrors, list),
+                (self.scheduling.get("manifest_path"), optional_text),
+                (self.scheduling.get("adaptive_chunk_sizing", False), bool),
+                (self.scheduling.get("adaptive_mirror_routing", False), bool),
+            ]
+            expected += [(m, str) for m in (mirrors if isinstance(mirrors, list) else ())]
         for value, kind in expected:
-            if not isinstance(value, kind):
+            # A boolean passes for an int, and reads as a size of one.
+            if not isinstance(value, kind) or (kind is int and isinstance(value, bool)):
                 raise TypeError(f"state holds {value!r:.40}, a {type(value).__name__}, in the wrong place")
+        if "\0" in self.target_path + (self.output_path or ""):
+            raise ValueError("state holds a path with a null byte")
 
     @classmethod
     def from_json(cls, json_str: str) -> DownloadState:
