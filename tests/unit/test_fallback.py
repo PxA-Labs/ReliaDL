@@ -298,7 +298,7 @@ class TestFallbackSucceeds(_Base):
         self.assert_saved(self.fetch())
 
     def test_rate_limit_applies(self) -> None:
-        # The bucket starts full, so only what exceeds its capacity is delayed.
+        # A session's bucket starts empty, so every byte is paid for.
         engine = self.engine(max_bandwidth_bytes_per_sec=MB)
         started = time.monotonic()
         asyncio.run(engine.download(self.server.url, self.output))

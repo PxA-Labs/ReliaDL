@@ -16,6 +16,7 @@ An origin that cannot serve ranges is fetched with one plain GET instead (see
 from __future__ import annotations
 
 import asyncio
+import copy
 import errno
 import importlib.util
 import os
@@ -237,9 +238,7 @@ class DownloadEngine:
         # What the current (or last) session actually does; None before the first.
         self.scheduling_policy: Optional[SchedulingPolicy] = None
         self._shutdown = asyncio.Event()
-        self._limiter: Optional[TokenBucketRateLimiter] = None
-        if self._config.max_bandwidth_bytes_per_sec > 0:
-            self._limiter = TokenBucketRateLimiter(float(self._config.max_bandwidth_bytes_per_sec))
+        self._limiter: Optional[TokenBucketRateLimiter] = None  # one per session
         # -- Per-session progress accounting --
     # Bytes of chunks still in flight are
         # tracked separately so a retried chunk does not count twice.
@@ -848,7 +847,9 @@ class DownloadEngine:
             # Also reached when the last worker saw the shutdown and returned
             # before this loop did.
             if self._shutdown.is_set() and not _is_complete(state):
-                await settle(self._wind_down(workers, state, state_path, writer))
+                unsaved = await settle(self._wind_down(workers, state, state_path, writer))
+                if unsaved:  # "resume with ..." would promise what is not there
+                    raise unsaved
                 raise DownloadCancelledError(
                     f"Download interrupted; resume with: reliadl resume --state-file {state_path}",
                     state_file=str(state_path),
@@ -1390,16 +1391,16 @@ class DownloadEngine:
             self._last_checkpoint_at = time.monotonic()
             # Never abandoned: a save that outlived the session could bring back a
             # state file that was removed, or overwrite that of the next session.
-            # Taken before the fsync: a chunk finishing during it may not be covered.
-            covered = {c.index for c in state.completed_chunks}
-            await settle_in_thread(self._checkpoint_sync, state, state_path, writer, covered)
+            # What the save will claim is copied before the fsync starts: a chunk
+            # finishing during it may not be on disk, so it waits for the next one.
+            claimed = replace(state, chunks=[copy.copy(c) for c in state.chunks])
+            await settle_in_thread(self._checkpoint_sync, claimed, state_path, writer)
 
     def _checkpoint_sync(
         self,
-        state: DownloadState,
+        claimed: DownloadState,
         state_path: Path,
         writer: SparseFileWriter,
-        covered: set[int],
     ) -> None:
         """Blocking half of a checkpoint; always called through a worker thread."""
         if self._sync_failed:
@@ -1409,8 +1410,8 @@ class DownloadEngine:
         except StorageError:
             self._sync_failed = True
             raise
-        self._durable = covered
-        self._state_manager.save(state, state_path)
+        self._durable = {c.index for c in claimed.completed_chunks}
+        self._state_manager.save(claimed, state_path)
 
     async def _wind_down(
         self,
@@ -1419,16 +1420,19 @@ class DownloadEngine:
         state_path: Path,
         writer: SparseFileWriter,
         status: DownloadStatus = DownloadStatus.CANCELLED,
-    ) -> None:
+    ) -> Optional[StorageError]:
         """
         Stop the workers, then close the file and save the state for a resume.
 
         Writes that the cancelled workers left running in threads are waited for
         by ``writer.close()``; those not yet started fail on the closed writer.
 
-        A failed fsync is logged, not raised, so that whatever ended the session
-        is what gets reported; the state then claims only what an earlier fsync
-        confirmed.
+        A failed fsync or state save is logged, not raised, so that whatever ended
+        the session is what gets reported. After a failed fsync the state claims
+        only what an earlier one confirmed.
+
+        Returns:
+            Why the state was not saved, for a caller with nothing else to report.
         """
         for worker in workers:
             worker.cancel()
@@ -1448,8 +1452,15 @@ class DownloadEngine:
             for chunk in state.chunks:
                 if chunk.status.is_successful and chunk.index not in self._durable:
                     self._reset_chunk(chunk)
-        await asyncio.to_thread(self._state_manager.save, state, state_path)
+        try:
+            await asyncio.to_thread(self._state_manager.save, state, state_path)
+        except (StorageError, OSError) as err:
+            logger.error("download.save_failed", state_file=str(state_path), error=str(err))
+            if isinstance(err, StorageError):
+                return err
+            return StorageError(f"Could not save {state_path}: {err}", path=str(state_path), cause=err)
         logger.info("download.checkpoint", state_file=str(state_path), status=status.value)
+        return None
 
     @staticmethod
     def _sync_and_close(writer: SparseFileWriter) -> None:
@@ -1505,6 +1516,10 @@ class DownloadEngine:
 
     def _reset_progress(self) -> None:
         self._started_at = time.monotonic()
+        # A new bucket, and an empty one: the limit holds over the whole transfer,
+        # so nothing is saved up before it starts or while the engine is idle.
+        rate = self._config.max_bandwidth_bytes_per_sec
+        self._limiter = TokenBucketRateLimiter(float(rate), start_full=False) if rate > 0 else None
         self._chunks_since_checkpoint = 0
         self._last_checkpoint_at = time.monotonic()
         self._failed_mirrors = {}

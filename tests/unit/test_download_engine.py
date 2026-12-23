@@ -516,6 +516,88 @@ class TestFailingSync(DownloadEngineTestBase):
         self.assertEqual(self.statuses(), [False] * 6)
 
 
+class TestCheckpointClaims(DownloadEngineTestBase):
+    async def test_a_chunk_finishing_during_the_fsync_waits_for_the_next_checkpoint(self) -> None:
+        syncing, release = threading.Event(), threading.Event()
+        real = SparseFileWriter.sync
+
+        def held(writer: SparseFileWriter) -> None:
+            syncing.set()
+            release.wait(10)
+            real(writer)
+
+        engine = DownloadEngine(_config())
+        state = DownloadState(
+            download_id="d", url=self.server.url, target_path=str(self.output), file_size=2 * MB,
+            chunks=plan_chunks(2 * MB, MB),
+        )
+        state.chunks[0].mark_complete("0" * 64)
+        writer = SparseFileWriter(self.tmp / "f.part", 2 * MB)
+        self.addCleanup(writer.close)
+
+        with mock.patch.object(SparseFileWriter, "sync", held):
+            checkpoint = asyncio.create_task(
+                engine._maybe_checkpoint(state, self.state_path, writer, force=True)
+            )
+            self.assertTrue(await asyncio.to_thread(syncing.wait, 10))
+            state.chunks[1].mark_complete("1" * 64)
+            release.set()
+            await checkpoint
+
+        saved = StateManager().load(self.state_path)
+        self.assertEqual(
+            [c.status for c in saved.chunks], [ChunkStatus.COMPLETE, ChunkStatus.PENDING]
+        )
+        self.assertIsNone(saved.chunks[1].computed_hash)
+        self.assertEqual(state.chunks[1].status, ChunkStatus.COMPLETE)  # the session keeps it
+
+        await engine._maybe_checkpoint(state, self.state_path, writer, force=True)
+        self.assertEqual(len(StateManager().load(self.state_path).completed_chunks), 2)
+
+
+class TestFailingSaveAtTeardown(DownloadEngineTestBase):
+    """The state cannot be saved while a session winds down."""
+
+    def failing_save(self):  # type: ignore[no-untyped-def]
+        real = StateManager.save
+
+        def save(manager, state, state_path=None, **kwargs):  # type: ignore[no-untyped-def]
+            if state.status in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
+                raise StorageError("disk full")
+            return real(manager, state, state_path, **kwargs)
+
+        return mock.patch.object(StateManager, "save", save)
+
+    async def test_the_original_error_is_not_replaced(self) -> None:
+        self.server.fail_once = {0: 404}
+        with self.failing_save(), capture_logs() as logs:
+            with self.assertRaises(ClientError):
+                await DownloadEngine(_config(max_parallel_workers=1)).download(self.server.url, self.output)
+        self.assertIn("download.save_failed", [entry["event"] for entry in logs])
+
+    async def test_a_cancellation_is_not_replaced(self) -> None:
+        self.server.gate_from = 0
+        with self.failing_save(), capture_logs() as logs:
+            task = asyncio.create_task(DownloadEngine(_config()).download(self.server.url, self.output))
+            while not self.state_path.exists():
+                await asyncio.sleep(0.02)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertIn("download.save_failed", [entry["event"] for entry in logs])
+
+    async def test_a_requested_stop_reports_that_the_state_was_not_saved(self) -> None:
+        self.server.gate_from = MB
+        engine: DownloadEngine
+        engine = DownloadEngine(
+            _config(max_parallel_workers=1),
+            progress_callback=lambda r: r.chunks_complete and engine.request_shutdown(),
+        )
+        with self.failing_save():
+            with self.assertRaisesRegex(StorageError, "disk full"):
+                await asyncio.wait_for(engine.download(self.server.url, self.output), timeout=10)
+
+
 class TestSettle(unittest.IsolatedAsyncioTestCase):
     async def _cancelled(self, error: Optional[Exception]) -> list:
         release = asyncio.Event()

@@ -7,12 +7,14 @@ for Ctrl+C, resume and the single-stream fallback.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import signal
 import unittest
 
 from reliadl.download_engine import DownloadEngine
-from reliadl.models import ChunkStatus, DownloadStatus
+from reliadl.exceptions import DownloadCancelledError
+from reliadl.models import ChunkStatus, DownloadResult, DownloadStatus, ProgressReport
 from reliadl.state_manager import StateManager
 from tests.unit.test_download_engine import DownloadEngineTestBase, _config
 from tests.unit.test_session_lock import POSIX, LockTestBase
@@ -23,17 +25,48 @@ MB = 1024 * 1024
 class TestRateLimit(DownloadEngineTestBase):
     payload_size = 5 * MB
 
-    async def test_sustained_rate_is_within_three_percent_of_the_limit(self) -> None:
+    async def test_the_whole_transfer_is_within_three_percent_of_the_limit(self) -> None:
         limit = MB
         engine = DownloadEngine(_config(max_bandwidth_bytes_per_sec=limit))
 
         result = await engine.download(self.server.url, self.output)
 
         self.assertEqual(self.output.read_bytes(), self.payload)
-        # The bucket starts with one second of allowance, which is spent at once;
-        # the limit is on what follows, here four seconds of transfer.
-        rate = (self.payload_size - limit) / result.elapsed_seconds
+        rate = self.payload_size / result.elapsed_seconds
         self.assertAlmostEqual(rate, limit, delta=0.03 * limit, msg=f"{result.elapsed_seconds:.3f}s")
+
+
+class TestRateLimitAfterIdling(DownloadEngineTestBase):
+    payload_size = 3 * MB
+    limit = 2 * MB
+
+    def assert_not_faster_than_the_limit(self, result: DownloadResult) -> None:
+        seconds = result.total_bytes_downloaded / self.limit
+        self.assertGreaterEqual(result.elapsed_seconds, 0.97 * seconds)
+
+    async def test_no_session_spends_what_an_idle_engine_saved_up(self) -> None:
+        engine: DownloadEngine
+
+        def stop_after_a_chunk(report: ProgressReport) -> None:
+            if interrupt and report.chunks_complete >= 1:
+                engine.request_shutdown()
+
+        engine = DownloadEngine(
+            _config(max_bandwidth_bytes_per_sec=self.limit, max_parallel_workers=1),
+            progress_callback=stop_after_a_chunk,
+        )
+        interrupt = False
+        await asyncio.sleep(1.2)  # longer than the bucket takes to fill
+        self.assert_not_faster_than_the_limit(await engine.download(self.server.url, self.output))
+        await asyncio.sleep(1.2)
+        self.assert_not_faster_than_the_limit(await engine.download(self.server.url, self.output))
+
+        interrupt = True
+        with self.assertRaises(DownloadCancelledError):
+            await engine.download(self.server.url, self.output)
+        interrupt = False
+        await asyncio.sleep(1.2)
+        self.assert_not_faster_than_the_limit(await engine.resume(self.state_path))
 
 
 class TestCtrlCThenResume(LockTestBase):
