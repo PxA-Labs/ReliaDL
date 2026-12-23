@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **engine**: A failed state save while stopping no longer replaces the original error or cancellation
 - **cli**: A state file or `.ReliaDL` that may not be opened is reported as an error instead of a traceback
 - **proxy**: A malformed reply to `CONNECT` no longer leaks the socket
+- **cli**: Ctrl+C no longer reports the state as saved when saving it failed
+- **state**: A state file of the wrong shape (a renamed key, `[]`, `null`) now falls back to the backup instead of raising a traceback
+- **state**: The backup and its directory entry are synced before the in-place write fallback truncates the state file
+- **state**: A file or directory that may not be looked at is no longer treated as missing on Python 3.14 and later
+- **engine**: Worker errors and failed saves are logged instead of being replaced or dropped, and the partial file is closed when a session fails before fetching
 - **packaging**: Sync Dockerfile, reliadl.spec, and mkdocs.yml with master and reliadl package structure
 - **ci**: Resolve template variables for nFPM in packages.yml
 - **packaging**: Remove Markdown changelog parsing from nFPM spec and bundle as doc

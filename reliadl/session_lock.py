@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import AsyncIterator, Generator, Iterator, Optional
 
 from reliadl.exceptions import StorageError, TargetBusyError
+from reliadl.fs import is_dir, stat_if_present
 from reliadl.logger import get_logger
 
 if sys.platform == "win32":
@@ -94,16 +95,12 @@ def _not_regular(path: Path) -> StorageError:
 
 def blocked_directory(directory: Path) -> Optional[StorageError]:
     """The error if the state directory's name is taken, or leads somewhere we may not look."""
-    if not os.path.lexists(directory):
-        return None
-    # os.stat, because is_dir() raises or answers False depending on the version.
     try:
-        if stat.S_ISDIR(os.stat(directory).st_mode):
+        # lstat first: a dangling link is in the way, though nothing is behind it.
+        if stat_if_present(directory, follow_symlinks=False) is None or is_dir(directory):
             return None
-    except (FileNotFoundError, NotADirectoryError):
-        pass  # a dangling link
-    except OSError as err:
-        return StorageError(f"Cannot open {directory}: {err}", path=str(directory), cause=err)
+    except StorageError as err:
+        return StorageError(f"Cannot open {directory}: {err.__cause__}", path=str(directory), cause=err)
     return StorageError(f"{directory} is not a directory; remove it", path=str(directory))
 
 

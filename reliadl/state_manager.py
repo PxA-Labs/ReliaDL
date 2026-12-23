@@ -6,10 +6,10 @@ automated backup rotation, corrupted state recovery, and on-disk chunk reconcili
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
-import stat
 import threading
 import uuid
 from pathlib import Path
@@ -20,6 +20,7 @@ from reliadl.exceptions import (
     StateNotFoundError,
     StorageError,
 )
+from reliadl.fs import exists, is_file
 from reliadl.logger import get_logger
 from reliadl.models import (
     ChunkState,
@@ -32,21 +33,6 @@ logger = get_logger(__name__)
 # Owner read/write only (POSIX 0600)
 STATE_FILE_PERMISSIONS = 0o600
 CHUNK_FILE_PERMISSIONS = 0o600
-
-
-def is_state_file(path: Path) -> bool:
-    """
-    Whether ``path`` is a file, raising StorageError if that may not be seen.
-
-    ``Path.is_file`` raises a bare PermissionError there, or from Python 3.14
-    answers False, which would report a saved session as missing.
-    """
-    try:
-        return stat.S_ISREG(os.stat(path).st_mode)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError as err:
-        raise StorageError(f"Failed to read state file {path}: {err}", path=str(path), cause=err) from err
 
 
 class StateManager:
@@ -155,7 +141,7 @@ class StateManager:
             rotated = (
                 rotate_backup
                 and self.backup_enabled
-                and path.is_file()
+                and is_file(path)
                 and self._rotate_backup(path, bak_path)
             )
 
@@ -167,6 +153,9 @@ class StateManager:
                 # fails. That truncates the primary first, so only when doing so
                 # cannot cost the last good copy.
                 if not (rotated or self._safe_to_truncate(path, bak_path)):
+                    raise
+                # The backup's name must be on disk before the only other copy goes.
+                if not self._fsync_directory(path.parent):
                     raise
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(json_data)
@@ -180,17 +169,7 @@ class StateManager:
                 pass
 
             # 6. Fsync parent directory
-            try:
-                dir_fd = os.open(str(path.parent), os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            except OSError as exc:
-                # Directory fsync is unsupported on Windows, so this is expected
-                # there. Where it is supported and still fails, the rename may not
-                # survive a crash, which is worth a line in the log.
-                logger.debug("state.dir_fsync_failed", path=str(path.parent), error=str(exc))
+            self._fsync_directory(path.parent)
 
             return path
 
@@ -201,15 +180,34 @@ class StateManager:
                 cause=e,
             ) from e
         finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _fsync_directory(self, directory: Path) -> bool:
+        """
+        Make renames in ``directory`` durable. False if that was tried and failed.
+
+        Windows cannot open a directory, and some filesystems reject the call:
+        there is nothing more to be done there, so those count as done.
+        """
+        if os.name == "nt":
+            return True
+        try:
+            dir_fd = os.open(str(directory), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as exc:
+            logger.debug("state.dir_fsync_failed", path=str(directory), error=str(exc))
+            return exc.errno in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP)
+        return True
 
     def _safe_to_truncate(self, path: Path, bak_path: Path) -> bool:
         """True if losing what the primary holds cannot lose a saved session."""
-        if not path.exists():
+        if not exists(path):
             return True
         return not self._readable(path) and self._readable(bak_path)
 
@@ -237,6 +235,8 @@ class StateManager:
                 os.chmod(staged, STATE_FILE_PERMISSIONS)
             except OSError:
                 pass
+            with open(staged, "r+b") as copied:  # Windows syncs only a writable file
+                os.fsync(copied.fileno())
             os.replace(staged, bak_path)
             return True
         except Exception as exc:  # the old backup stays; the save itself goes on
@@ -263,8 +263,8 @@ class StateManager:
         bak_path = path.parent / f"{path.name}.bak"
 
         # Check if primary exists
-        if not is_state_file(path):
-            if auto_recover and is_state_file(bak_path):
+        if not is_file(path):
+            if auto_recover and is_file(bak_path):
                 # Attempt restore from backup
                 try:
                     return self._load_file(bak_path)
@@ -279,7 +279,7 @@ class StateManager:
         try:
             return self._load_file(path)
         except StateCorruptedError as primary_err:
-            if not (auto_recover and is_state_file(bak_path)):
+            if not (auto_recover and is_file(bak_path)):
                 raise
             try:
                 state = self._load_file(bak_path)
@@ -327,7 +327,7 @@ class StateManager:
         except (StateNotFoundError, StateCorruptedError) as primary_error:
             resolved = Path(state_path).resolve()
             backup_path = resolved.with_name(f"{resolved.name}.bak")
-            if is_state_file(backup_path):
+            if is_file(backup_path):
                 try:
                     return self.load(backup_path, auto_recover=False), True
                 except StateCorruptedError:
@@ -363,8 +363,9 @@ class StateManager:
 
         try:
             return DownloadState.from_json(content)
+        # TypeError, AttributeError: valid JSON of the wrong shape.
         # RecursionError: JSON nested too deeply for the parser.
-        except (json.JSONDecodeError, ValueError, KeyError, RecursionError) as e:
+        except (json.JSONDecodeError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
             raise StateCorruptedError(
                 f"State file corrupted or invalid JSON in {file_path}: {e}",
                 state_file=str(file_path),
@@ -375,7 +376,7 @@ class StateManager:
         """True if state file or backup file exists."""
         p = Path(state_path).resolve()
         bak = p.parent / f"{p.name}.bak"
-        return p.is_file() or bak.is_file()
+        return is_file(p) or is_file(bak)
 
     def delete(
         self,
@@ -384,18 +385,14 @@ class StateManager:
     ) -> None:
         """Remove state file and optional backup file."""
         p = Path(state_path).resolve()
-        if p.is_file():
+        for path in (p, p.parent / f"{p.name}.bak") if delete_backup else (p,):
+            # No look first: a refusal to look must not leave the file behind.
             try:
-                p.unlink()
-            except OSError:
+                path.unlink()
+            except (FileNotFoundError, NotADirectoryError):
                 pass
-        if delete_backup:
-            bak = p.parent / f"{p.name}.bak"
-            if bak.is_file():
-                try:
-                    bak.unlink()
-                except OSError:
-                    pass
+            except OSError as err:
+                logger.warning("state.not_removed", state_file=str(path), error=str(err))
 
     def reconcile_inventory(
         self,

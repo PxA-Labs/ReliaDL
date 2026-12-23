@@ -43,6 +43,7 @@ from reliadl.exceptions import (
     StorageError,
     SubBlockCorruptedError,
 )
+from reliadl.fs import exists, is_file
 from reliadl.hash_verifier import (
     StreamingHashVerifier,
     compute_file_hash,
@@ -259,6 +260,9 @@ class DownloadEngine:
         # Indexes of the chunks an fsync has confirmed, and whether one has failed.
         self._durable: set[int] = set()
         self._sync_failed = False
+        # How this session's saves went, for whoever reports how it ended.
+        self.state_saved = False
+        self.save_failure: Optional[StorageError] = None
         # Built per transfer in _run, because it is sized from the file.
         self._scheduler: Optional[TransferScheduler] = None
         # chunk index -> mirrors that already failed this chunk, this session only
@@ -359,7 +363,11 @@ class DownloadEngine:
             )
             state_path = self._state_manager.get_state_path(output)
             try:
-                return await self._run(client, info, state, state_path, writer)
+                try:
+                    return await self._run(client, info, state, state_path, writer)
+                finally:  # also when it fails before there is anything to wind down
+                    if not writer.is_closed:
+                        await settle_in_thread(writer.close)
             except RangeNotSupportedError as err:
                 # Starting over is only right when nothing is lost by it. A
                 # finished chunk proves the server can do ranges, so that session
@@ -485,30 +493,37 @@ class DownloadEngine:
             "download starts from the beginning"
         )
         part = output.with_name(output.name + PART_SUFFIX)
-        if fetch.wrote_part:
-            fate = "could not be removed" if part.exists() else "was removed"
-            return f"Download interrupted: the partial file {fate}. {start_over}"
-        if part.exists() or self._state_manager.exists(self._state_manager.get_state_path(output)):
-            return (
-                "Download interrupted before anything was written: the files of an "
-                f"earlier session were kept. {start_over}"
-            )
+        try:
+            if fetch.wrote_part:
+                fate = "could not be removed" if exists(part) else "was removed"
+                return f"Download interrupted: the partial file {fate}. {start_over}"
+            if exists(part) or self._state_manager.exists(self._state_manager.get_state_path(output)):
+                return (
+                    "Download interrupted before anything was written: the files of an "
+                    f"earlier session were kept. {start_over}"
+                )
+        except StorageError as err:  # this is raised in place of the interruption
+            return f"Download interrupted: what is left could not be checked ({err.message}). {start_over}"
         return f"Download interrupted: nothing was written. {start_over}"
 
     async def _until_shutdown(self, transfer: Coroutine[Any, Any, None]) -> None:
         """Await a single-stream transfer, aborting it if a shutdown is requested first."""
         task = asyncio.create_task(transfer)
         stop = asyncio.create_task(self._shutdown.wait())
+        reported = False  # whether the transfer's own outcome reaches the caller
         try:
             await asyncio.wait({task, stop}, return_when=asyncio.FIRST_COMPLETED)
             if self._shutdown.is_set() and not task.done():
                 raise DownloadCancelledError("Download interrupted")
+            reported = True
             await task
         finally:
             stop.cancel()
             # Nothing may still be writing when the caller removes the file.
             task.cancel()
-            await settle(asyncio.gather(task, return_exceptions=True))
+            [outcome] = await settle(asyncio.gather(task, return_exceptions=True))
+            if not reported and isinstance(outcome, Exception):
+                logger.error("download.stream_error", error=str(outcome), kind=type(outcome).__name__)
 
     async def resume(self, state_path: Union[str, Path]) -> DownloadResult:
         """
@@ -550,32 +565,32 @@ class DownloadEngine:
                     url=state.url,
                 )
 
-            if not part_path.is_file():
+            if not is_file(part_path):
                 for chunk in state.chunks:
                     self._reset_chunk(chunk)
             writer = SparseFileWriter(part_path, state.file_size, check_disk_space=False)
             try:
                 await asyncio.to_thread(self._revalidate_chunks, state, writer)
-            except BaseException:
+                state.status = DownloadStatus.DOWNLOADING
+                _drop_conflicting_chunks(state)
+                policy = self._resume_policy(state)
+                # A resumed session keeps the boundaries already recorded in the
+                # state file; adaptive sizing only applies to the part of the file
+                # that was never planned, so the planner starts past what the
+                # earlier session covered.
+                planned_through = _add_missing_chunks(
+                    state, state.chunk_size, fill_tail=not policy.adaptive_chunks
+                )
+                self._scheduler = self._build_scheduler(state.url, state.file_size, policy)
+                self._scheduler.advance_to(
+                    planned_through, max((c.index for c in state.chunks), default=-1) + 1
+                )
+                return await self._run(client, info, state, path, writer)
+            finally:
                 # Re-hashing can take minutes, so a cancelled resume does not wait
                 # for it: closing the writer makes its next read fail instead.
-                await settle_in_thread(writer.close)
-                raise
-            state.status = DownloadStatus.DOWNLOADING
-            _drop_conflicting_chunks(state)
-            policy = self._resume_policy(state)
-            # A resumed session keeps the boundaries already recorded in the
-            # state file; adaptive sizing only applies to the part of the file
-            # that was never planned, so the planner starts past what the
-            # earlier session covered.
-            planned_through = _add_missing_chunks(
-                state, state.chunk_size, fill_tail=not policy.adaptive_chunks
-            )
-            self._scheduler = self._build_scheduler(state.url, state.file_size, policy)
-            self._scheduler.advance_to(
-                planned_through, max((c.index for c in state.chunks), default=-1) + 1
-            )
-            return await self._run(client, info, state, path, writer)
+                if not writer.is_closed:
+                    await settle_in_thread(writer.close)
 
     async def probe(self, client: httpx.AsyncClient, url: str) -> RemoteFileInfo:
         """
@@ -813,7 +828,7 @@ class DownloadEngine:
             pass
 
         self._announce_policy()
-        self._state_manager.save(state, state_path)
+        self._save_state(state, state_path)
         worker_count = min(self._config.max_parallel_workers, max(1, queue.qsize()))
         logger.info(
             "download.start",
@@ -1242,7 +1257,7 @@ class DownloadEngine:
         # expected hash nothing below would notice a missing range.
         if not _is_complete(state):
             state.status = DownloadStatus.FAILED
-            self._state_manager.save(state, state_path)
+            self._try_save_state(state, state_path)
             raise ReliaDLError(
                 "Fetched chunks do not cover the file exactly, so it was not saved; "
                 f"complete it with: reliadl resume --state-file {state_path}"
@@ -1258,7 +1273,7 @@ class DownloadEngine:
             if state.expected_file_hash:
                 if not constant_time_compare(file_hash, state.expected_file_hash):
                     state.status = DownloadStatus.FAILED
-                    self._state_manager.save(state, state_path)
+                    self._try_save_state(state, state_path)
                     raise FileHashMismatchError(
                         f"Downloaded file hash {file_hash} does not match expected {state.expected_file_hash}",
                         context={"path": str(part_path)},
@@ -1411,7 +1426,27 @@ class DownloadEngine:
             self._sync_failed = True
             raise
         self._durable = {c.index for c in claimed.completed_chunks}
-        self._state_manager.save(claimed, state_path)
+        self._save_state(claimed, state_path)
+
+    def _save_state(self, state: DownloadState, state_path: Path) -> None:
+        """Save, remembering how it went for whoever reports the end of the session."""
+        try:
+            self._state_manager.save(state, state_path)
+        except (StorageError, OSError) as err:
+            self.save_failure = err if isinstance(err, StorageError) else StorageError(
+                f"Could not save {state_path}: {err}", path=str(state_path), cause=err
+            )
+            raise
+        self.state_saved, self.save_failure = True, None
+
+    def _try_save_state(self, state: DownloadState, state_path: Path) -> Optional[StorageError]:
+        """Save where something else is already being reported: log a failure, do not raise it."""
+        try:
+            self._save_state(state, state_path)
+        except (StorageError, OSError) as err:
+            logger.error("download.save_failed", state_file=str(state_path), error=str(err))
+            return self.save_failure
+        return None
 
     async def _wind_down(
         self,
@@ -1436,7 +1471,10 @@ class DownloadEngine:
         """
         for worker in workers:
             worker.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
+        # Logged before anything below can fail or be cancelled and take their place.
+        for outcome in await asyncio.gather(*workers, return_exceptions=True):
+            if isinstance(outcome, Exception) and not isinstance(outcome, DownloadCancelledError):
+                logger.error("download.worker_failed", error=str(outcome), kind=type(outcome).__name__)
         for chunk in state.chunks:
             if chunk.status in (ChunkStatus.IN_PROGRESS, ChunkStatus.DOWNLOADING, ChunkStatus.FAILED):
                 chunk.status = ChunkStatus.PENDING
@@ -1452,13 +1490,9 @@ class DownloadEngine:
             for chunk in state.chunks:
                 if chunk.status.is_successful and chunk.index not in self._durable:
                     self._reset_chunk(chunk)
-        try:
-            await asyncio.to_thread(self._state_manager.save, state, state_path)
-        except (StorageError, OSError) as err:
-            logger.error("download.save_failed", state_file=str(state_path), error=str(err))
-            if isinstance(err, StorageError):
-                return err
-            return StorageError(f"Could not save {state_path}: {err}", path=str(state_path), cause=err)
+        unsaved = await asyncio.to_thread(self._try_save_state, state, state_path)
+        if unsaved:
+            return unsaved
         logger.info("download.checkpoint", state_file=str(state_path), status=status.value)
         return None
 
@@ -1516,6 +1550,7 @@ class DownloadEngine:
 
     def _reset_progress(self) -> None:
         self._started_at = time.monotonic()
+        self.state_saved, self.save_failure = False, None
         # A new bucket, and an empty one: the limit holds over the whole transfer,
         # so nothing is saved up before it starts or while the engine is idle.
         rate = self._config.max_bandwidth_bytes_per_sec

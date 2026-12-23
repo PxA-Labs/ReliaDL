@@ -175,7 +175,7 @@ A short, read-only summary of the saved session of one download, or of every ses
 reliadl status [PATH]
 ```
 
-`PATH` is the output file of a download, or a directory (default: the current one). For a file it shows the status as last saved, the progress, when it was saved, the source URL (credentials redacted) and the `resume` command. For a directory it prints one line per session found in its `.ReliaDL` folder. A status of `DOWNLOADING` means the session was last saved while downloading; it does not say that a process is still running. If the state file is damaged, its backup is used and the output says so. No file is modified.
+`PATH` is the output file of a download, or a directory (default: the current one). For a file it shows the status as last saved, the progress, when it was saved, the source URL (credentials redacted) and the `resume` command. For a directory it prints one line per session found in its `.ReliaDL` folder. A status of `DOWNLOADING` means the session was last saved while downloading; it does not say that a process is still running. If the state file is damaged, its backup is used and the output says so. If the file or directory to be read may not be looked at, that is an error with exit status `1`, not "no saved session". No file is modified.
 
 Exit status is `1` when the named file has no saved session, or a session cannot be read.
 
