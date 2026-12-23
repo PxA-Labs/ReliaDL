@@ -238,8 +238,14 @@
 </span><span id=__span-4-29><a id=__codelineno-4-29 name=__codelineno-4-29 href=#__codelineno-4-29></a>    <span class=n>average_speed_bps</span><span class=p>:</span> <span class=nb>float</span>
 </span><span id=__span-4-30><a id=__codelineno-4-30 name=__codelineno-4-30 href=#__codelineno-4-30></a><span class=w>    </span><span class=sd>"""Average download speed in bytes per second."""</span>
 </span><span id=__span-4-31><a id=__codelineno-4-31 name=__codelineno-4-31 href=#__codelineno-4-31></a>
-</span><span id=__span-4-32><a id=__codelineno-4-32 name=__codelineno-4-32 href=#__codelineno-4-32></a>    <span class=n>download_id</span><span class=p>:</span> <span class=nb>str</span>
-</span><span id=__span-4-33><a id=__codelineno-4-33 name=__codelineno-4-33 href=#__codelineno-4-33></a><span class=w>    </span><span class=sd>"""Unique identifier for this download session."""</span>
+</span><span id=__span-4-32><a id=__codelineno-4-32 name=__codelineno-4-32 href=#__codelineno-4-32></a>    <span class=n>single_stream</span><span class=p>:</span> <span class=nb>bool</span>
+</span><span id=__span-4-33><a id=__codelineno-4-33 name=__codelineno-4-33 href=#__codelineno-4-33></a><span class=w>    </span><span class=sd>"""True if the server could not serve byte ranges; the file counts as one chunk."""</span>
+</span><span id=__span-4-34><a id=__codelineno-4-34 name=__codelineno-4-34 href=#__codelineno-4-34></a>
+</span><span id=__span-4-35><a id=__codelineno-4-35 name=__codelineno-4-35 href=#__codelineno-4-35></a>    <span class=n>completeness_confirmed</span><span class=p>:</span> <span class=nb>bool</span>
+</span><span id=__span-4-36><a id=__codelineno-4-36 name=__codelineno-4-36 href=#__codelineno-4-36></a><span class=w>    </span><span class=sd>"""False if the server declared no length and there was no hash to check."""</span>
+</span><span id=__span-4-37><a id=__codelineno-4-37 name=__codelineno-4-37 href=#__codelineno-4-37></a>
+</span><span id=__span-4-38><a id=__codelineno-4-38 name=__codelineno-4-38 href=#__codelineno-4-38></a>    <span class=n>download_id</span><span class=p>:</span> <span class=nb>str</span>
+</span><span id=__span-4-39><a id=__codelineno-4-39 name=__codelineno-4-39 href=#__codelineno-4-39></a><span class=w>    </span><span class=sd>"""Unique identifier for this download session."""</span>
 </span></code></pre></div> <hr> <h3 id=24-verificationresult>2.4 <code>VerificationResult</code><a class=headerlink href=#24-verificationresult title="Permanent link">&para;</a></h3> <div class="language-python highlight"><pre><span></span><code><span id=__span-5-1><a id=__codelineno-5-1 name=__codelineno-5-1 href=#__codelineno-5-1></a><span class=nd>@dataclass</span><span class=p>(</span><span class=n>frozen</span><span class=o>=</span><span class=kc>True</span><span class=p>)</span>
 </span><span id=__span-5-2><a id=__codelineno-5-2 name=__codelineno-5-2 href=#__codelineno-5-2></a><span class=k>class</span><span class=w> </span><span class=nc>VerificationResult</span><span class=p>:</span>
 </span><span id=__span-5-3><a id=__codelineno-5-3 name=__codelineno-5-3 href=#__codelineno-5-3></a><span class=w>    </span><span class=sd>"""Result of a hash verification operation."""</span>
@@ -272,9 +278,9 @@
 </span><span id=__span-6-6><a id=__codelineno-6-6 name=__codelineno-6-6 href=#__codelineno-6-6></a>    <span class=n>timestamp</span><span class=p>:</span> <span class=n>datetime</span>
 </span><span id=__span-6-7><a id=__codelineno-6-7 name=__codelineno-6-7 href=#__codelineno-6-7></a>
 </span><span id=__span-6-8><a id=__codelineno-6-8 name=__codelineno-6-8 href=#__codelineno-6-8></a>    <span class=c1># Byte progress</span>
-</span><span id=__span-6-9><a id=__codelineno-6-9 name=__codelineno-6-9 href=#__codelineno-6-9></a>    <span class=n>total_bytes</span><span class=p>:</span> <span class=nb>int</span>
+</span><span id=__span-6-9><a id=__codelineno-6-9 name=__codelineno-6-9 href=#__codelineno-6-9></a>    <span class=n>total_bytes</span><span class=p>:</span> <span class=nb>int</span> <span class=o>|</span> <span class=kc>None</span>              <span class=c1># None while the size is unknown</span>
 </span><span id=__span-6-10><a id=__codelineno-6-10 name=__codelineno-6-10 href=#__codelineno-6-10></a>    <span class=n>downloaded_bytes</span><span class=p>:</span> <span class=nb>int</span>
-</span><span id=__span-6-11><a id=__codelineno-6-11 name=__codelineno-6-11 href=#__codelineno-6-11></a>    <span class=n>percentage</span><span class=p>:</span> <span class=nb>float</span>                    <span class=c1># 0.0 – 100.0</span>
+</span><span id=__span-6-11><a id=__codelineno-6-11 name=__codelineno-6-11 href=#__codelineno-6-11></a>    <span class=n>percentage</span><span class=p>:</span> <span class=nb>float</span> <span class=o>|</span> <span class=kc>None</span>             <span class=c1># 0.0 – 100.0; None while the size is unknown</span>
 </span><span id=__span-6-12><a id=__codelineno-6-12 name=__codelineno-6-12 href=#__codelineno-6-12></a>
 </span><span id=__span-6-13><a id=__codelineno-6-13 name=__codelineno-6-13 href=#__codelineno-6-13></a>    <span class=c1># Chunk progress</span>
 </span><span id=__span-6-14><a id=__codelineno-6-14 name=__codelineno-6-14 href=#__codelineno-6-14></a>    <span class=n>total_chunks</span><span class=p>:</span> <span class=nb>int</span>
