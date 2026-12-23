@@ -75,23 +75,23 @@ runtime  →  python:3.12-alpine (clean)
 
 ## 4. Prometheus Metrics
 
-The metrics endpoint is served by `MetricsServer` from `reliadl.telemetry`, which
-listens on **9100** by default. There is no `reliadl metrics` subcommand; the
-server is started from the code that performs the transfer, so it is exposed by
-running your own entrypoint rather than the CLI:
+`download` and `resume` take `--metrics-port`, but that server listens on
+`127.0.0.1`, which is not reachable from outside the container. To publish the
+port, run your own entrypoint around `MetricsServer`:
 
 ```python
-from reliadl.telemetry import DownloadMetrics, MetricsRegistry, MetricsServer
+import asyncio
 
-registry = MetricsRegistry()
-metrics = DownloadMetrics(registry)
-server = MetricsServer(registry, host="0.0.0.0", port=9100)
-server.start()
-# ... run the transfer, then server.stop()
+from reliadl.download_engine import DownloadEngine
+from reliadl.telemetry import DownloadMetrics, MetricsServer
+
+metrics = DownloadMetrics()
+with MetricsServer(metrics.registry, host="0.0.0.0", port=9100):
+    engine = DownloadEngine(metrics=metrics)
+    asyncio.run(engine.download("https://example.com/file.iso", "/downloads/file.iso"))
 ```
 
-`host` defaults to `127.0.0.1`, which is not reachable from outside the
-container; bind `0.0.0.0` as above when publishing the port.
+`host` defaults to `127.0.0.1`; bind `0.0.0.0` as above when publishing the port.
 
 ```bash
 docker run --rm \

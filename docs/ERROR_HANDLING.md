@@ -105,8 +105,10 @@ ReliaDLError (base)
 
 | Error | Handling |
 |---|---|
-| HEAD request fails | Retry up to 3 times → fall back to blind download (unknown file size) |
-| Server doesn't support Range | Log warning, fall back to single-stream download |
+| HEAD answered with an error status | Probe with a one-byte range `GET`; if that shows no usable ranges, single-stream download. A connection failure or timeout during the probe ends the download |
+| Server doesn't support Range, or the file size is unknown | Log a warning, fall back to single-stream download (not resumable) |
+| Server advertises Range but answers with the whole file (200) | Single-stream download from zero if no chunk had completed; otherwise fail and keep the state file |
+| Range support is gone on `resume` | Fail with `RangeNotSupportedError`; the saved chunks are kept |
 | File changed during download (ETag mismatch) | Abort, restart with fresh state |
 | All workers fail simultaneously | Pause, retry all after backoff period |
 | Progress callback throws exception | Log warning, disable callback, continue download |
@@ -122,17 +124,31 @@ ReliaDLError (base)
 | HTTP 4xx (not 408/429) | Mark ABANDONED immediately (non-retryable) |
 | Hash mismatch | Delete chunk file, mark FAILED, retry |
 | Chunk size mismatch | Treat as corruption, mark FAILED, retry |
+| Range sent with a `Content-Encoding` other than `identity` | Fail without retrying |
+| Redirect loop (too many redirects) | Fail without retrying |
 
-### 2.3 State Management
+### 2.3 Single-Stream Fallback
+
+| Error | Handling |
+|---|---|
+| Fewer bytes than `Content-Length` (or the manifest size), timeout, 429, 5xx | Discard, back off, retry from byte zero |
+| No length declared and the stream ends cleanly | Succeed, but report completeness as not confirmed unless a hash was checked |
+| Hash mismatch, HTTP 4xx (not 408/429), unrequested `Content-Encoding` | Fail without retrying |
+| Disk full | `DiskFullError`: before the transfer if the size is known, otherwise when a write fails |
+| Any failure or cancellation | Remove the `.part` file; an existing output file is left as it was |
+
+### 2.4 State Management
 
 | Error | Handling |
 |---|---|
 | State file write fails | Retry write to different temp file name |
-| Atomic rename fails | Fall back to write-in-place (less safe) |
-| State file JSON parse error | Attempt recovery from backup state file |
+| Atomic rename fails | Write in place (less safe), but only if the backup was just taken from the state file, or the state file is unreadable and the backup is good, and only after the backup and its directory entry have been synced (directories cannot be synced on Windows); otherwise keep it and raise `StorageError` |
+| State file unreadable as JSON, nested too deeply, with a non-finite number, or of the wrong shape | Use the backup state file. It is never overwritten by the recovery, or by a damaged primary; if the repaired primary cannot be written, the recovered state is still used and a warning is logged |
+| `fsync` of the partial file fails | Log it, report the error that ended the session, and save a state that claims only chunks an earlier `fsync` confirmed |
+| State cannot be saved while a session stops | Log it and report the error or cancellation that ended the session; after a requested stop (`Ctrl+C`), report the failed save |
 | State file version mismatch | Attempt migration; if impossible, error out |
 
-### 2.4 File Assembly
+### 2.5 File Assembly
 
 | Error | Handling |
 |---|---|

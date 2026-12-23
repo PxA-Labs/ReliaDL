@@ -6,6 +6,7 @@ automated backup rotation, corrupted state recovery, and on-disk chunk reconcili
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -19,6 +20,7 @@ from reliadl.exceptions import (
     StateNotFoundError,
     StorageError,
 )
+from reliadl.fs import exists, is_file
 from reliadl.logger import get_logger
 from reliadl.models import (
     ChunkState,
@@ -80,6 +82,8 @@ class StateManager:
         self,
         state: DownloadState,
         state_path: Optional[Union[str, Path]] = None,
+        *,
+        rotate_backup: bool = True,
     ) -> Path:
         """
         Atomically persist DownloadState to disk using write-fsync-replace protocol.
@@ -88,7 +92,8 @@ class StateManager:
         1. Write state JSON to temporary file (.state.tmp.<pid>)
         2. Flush python buffer and execute os.fsync(fd) to commit physical disk blocks
         3. Enforce 0600 permissions
-        4. If existing state file exists, rotate to .state.bak
+        4. If the existing state file is readable, copy it to .state.bak
+           (skipped when ``rotate_backup`` is False)
         5. Atomically replace temp file into target .state path
         6. fsync parent directory to guarantee metadata persistence
         """
@@ -132,22 +137,26 @@ class StateManager:
                 # not hold when this fails, so it must not vanish silently.
                 logger.debug("state.chmod_failed", path=str(tmp_path), error=str(exc))
 
-            # 3. Create backup if primary state currently exists
-            if self.backup_enabled and path.is_file():
-                try:
-                    shutil.copy2(path, bak_path)
-                    try:
-                        os.chmod(bak_path, STATE_FILE_PERMISSIONS)
-                    except OSError:
-                        pass
-                except OSError:
-                    pass
+            # 3. Back up the state about to be replaced
+            rotated = (
+                rotate_backup
+                and self.backup_enabled
+                and is_file(path)
+                and self._rotate_backup(path, bak_path)
+            )
 
             # 4. Atomically replace temp file into target path
             try:
                 os.replace(tmp_path, path)
             except OSError:
-                # Fall back to write-in-place if cross-device or atomic replace fails
+                # Fall back to write-in-place if cross-device or atomic replace
+                # fails. That truncates the primary first, so only when doing so
+                # cannot cost the last good copy.
+                if not (rotated or self._safe_to_truncate(path, bak_path)):
+                    raise
+                # The backup's name must be on disk before the only other copy goes.
+                if not self._fsync_directory(path.parent):
+                    raise
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(json_data)
                     f.flush()
@@ -160,17 +169,7 @@ class StateManager:
                 pass
 
             # 6. Fsync parent directory
-            try:
-                dir_fd = os.open(str(path.parent), os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            except OSError as exc:
-                # Directory fsync is unsupported on Windows, so this is expected
-                # there. Where it is supported and still fails, the rename may not
-                # survive a crash, which is worth a line in the log.
-                logger.debug("state.dir_fsync_failed", path=str(path.parent), error=str(exc))
+            self._fsync_directory(path.parent)
 
             return path
 
@@ -181,11 +180,73 @@ class StateManager:
                 cause=e,
             ) from e
         finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _fsync_directory(self, directory: Path) -> bool:
+        """
+        Make renames in ``directory`` durable. False if that was tried and failed.
+
+        Windows cannot open a directory, and some filesystems reject the call:
+        there is nothing more to be done there, so those count as done.
+        """
+        if os.name == "nt":
+            return True
+        try:
+            dir_fd = os.open(str(directory), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as exc:
+            logger.debug("state.dir_fsync_failed", path=str(directory), error=str(exc))
+            return exc.errno in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP)
+        return True
+
+    def _safe_to_truncate(self, path: Path, bak_path: Path) -> bool:
+        """True if losing what the primary holds cannot lose a saved session."""
+        if not exists(path):
+            return True
+        return not self._readable(path) and self._readable(bak_path)
+
+    def _readable(self, path: Path) -> bool:
+        try:
+            self._load_file(path)
+        except Exception:
+            return False
+        return True
+
+    def _rotate_backup(self, path: Path, bak_path: Path) -> bool:
+        """
+        Copy a readable primary over the backup, never losing the backup on the way.
+
+        A damaged primary (after a recovery that could not be written back, say)
+        may be all that stands next to the one good copy, so it is not copied.
+        The copy is made aside and renamed, because a copy that fails half way
+        into the backup itself would truncate it.
+        """
+        staged = path.parent / f"{bak_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        try:
+            self._load_file(path)
+            shutil.copy2(path, staged)
+            try:
+                os.chmod(staged, STATE_FILE_PERMISSIONS)
+            except OSError:
+                pass
+            with open(staged, "r+b") as copied:  # Windows syncs only a writable file
+                os.fsync(copied.fileno())
+            os.replace(staged, bak_path)
+            return True
+        except Exception as exc:  # the old backup stays; the save itself goes on
+            logger.warning("state.backup_not_rotated", backup_file=str(bak_path), error=str(exc))
+            return False
+        finally:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def load(
         self,
@@ -202,8 +263,8 @@ class StateManager:
         bak_path = path.parent / f"{path.name}.bak"
 
         # Check if primary exists
-        if not path.is_file():
-            if auto_recover and bak_path.is_file():
+        if not is_file(path):
+            if auto_recover and is_file(bak_path):
                 # Attempt restore from backup
                 try:
                     return self._load_file(bak_path)
@@ -218,38 +279,74 @@ class StateManager:
         try:
             return self._load_file(path)
         except StateCorruptedError as primary_err:
-            if auto_recover and bak_path.is_file():
+            if not (auto_recover and is_file(bak_path)):
+                raise
+            try:
+                state = self._load_file(bak_path)
+            except (StateCorruptedError, StorageError) as backup_err:
+                # The primary error is the more useful one for the caller, but a
+                # corrupt backup means the safety net is gone too.
+                logger.error(
+                    "state.backup_recovery_failed",
+                    state_file=str(path),
+                    backup_file=str(bak_path),
+                    backup_error=str(backup_err),
+                    primary_error=str(primary_err),
+                )
+                raise primary_err
+            self._restore_primary(state, path, primary_err)
+            return state
+
+    def _restore_primary(self, state: DownloadState, path: Path, primary_err: Exception) -> None:
+        """Write a recovered state back. It has been read, so failing here loses nothing."""
+        try:
+            # The backup is the good copy: what it would be replaced with is not.
+            self.save(state, state_path=path, rotate_backup=False)
+        except (StorageError, OSError) as err:
+            logger.warning(
+                "state.recovery_write_failed", state_file=str(path), error=str(err),
+                primary_error=str(primary_err),
+            )
+            return
+        logger.warning(
+            "state.recovered_from_backup", state_file=str(path), primary_error=str(primary_err)
+        )
+
+    def load_readonly(self, state_path: Union[str, Path]) -> tuple[DownloadState, bool]:
+        """
+        Load a state file without writing anything, falling back to its backup.
+
+        ``load`` with ``auto_recover`` rewrites a damaged primary file, which a
+        diagnostic, or a session that does not yet hold the target, must not do.
+
+        Returns:
+            The state, and whether it came from the backup.
+        """
+        try:
+            return self.load(state_path, auto_recover=False), False
+        except (StateNotFoundError, StateCorruptedError) as primary_error:
+            resolved = Path(state_path).resolve()
+            backup_path = resolved.with_name(f"{resolved.name}.bak")
+            if is_file(backup_path):
                 try:
-                    state = self._load_file(bak_path)
-                    # Restore primary from backup
-                    self.save(state, state_path=path)
-                    logger.warning(
-                        "state.recovered_from_backup",
-                        state_file=str(path),
-                        backup_file=str(bak_path),
-                        primary_error=str(primary_err),
-                    )
-                    return state
-                except Exception as backup_err:
-                    # Previously `pass`, which discarded the only evidence that a
-                    # recovery was attempted. The primary error is still what the
-                    # caller gets -- it is the more useful one -- but a corrupt
-                    # backup is itself worth knowing about, because it means the
-                    # safety net is gone too.
-                    logger.error(
-                        "state.backup_recovery_failed",
-                        state_file=str(path),
-                        backup_file=str(bak_path),
-                        backup_error=str(backup_err),
-                        primary_error=str(primary_err),
-                    )
-            raise primary_err
+                    return self.load(backup_path, auto_recover=False), True
+                except StateCorruptedError:
+                    pass
+            # The primary's error is the more useful of the two.
+            raise primary_error
 
     def _load_file(self, file_path: Path) -> DownloadState:
         """Helper to read and parse a single state file."""
         try:
             with open(file_path, "r", encoding="utf-8") as f:
                 content = f.read().strip()
+        except UnicodeDecodeError as e:
+            # Binary damage is corruption like any other, so backup recovery applies.
+            raise StateCorruptedError(
+                f"State file is not valid UTF-8: {file_path}",
+                state_file=str(file_path),
+                details=str(e),
+            ) from e
         except OSError as e:
             raise StorageError(
                 f"Failed to read state file {file_path}: {e}",
@@ -266,7 +363,9 @@ class StateManager:
 
         try:
             return DownloadState.from_json(content)
-        except (json.JSONDecodeError, ValueError, KeyError) as e:
+        # TypeError, AttributeError: valid JSON of the wrong shape.
+        # RecursionError: JSON nested too deeply for the parser.
+        except (json.JSONDecodeError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
             raise StateCorruptedError(
                 f"State file corrupted or invalid JSON in {file_path}: {e}",
                 state_file=str(file_path),
@@ -277,7 +376,7 @@ class StateManager:
         """True if state file or backup file exists."""
         p = Path(state_path).resolve()
         bak = p.parent / f"{p.name}.bak"
-        return p.is_file() or bak.is_file()
+        return is_file(p) or is_file(bak)
 
     def delete(
         self,
@@ -286,18 +385,14 @@ class StateManager:
     ) -> None:
         """Remove state file and optional backup file."""
         p = Path(state_path).resolve()
-        if p.is_file():
+        for path in (p, p.parent / f"{p.name}.bak") if delete_backup else (p,):
+            # No look first: a refusal to look must not leave the file behind.
             try:
-                p.unlink()
-            except OSError:
+                path.unlink()
+            except (FileNotFoundError, NotADirectoryError):
                 pass
-        if delete_backup:
-            bak = p.parent / f"{p.name}.bak"
-            if bak.is_file():
-                try:
-                    bak.unlink()
-                except OSError:
-                    pass
+            except OSError as err:
+                logger.warning("state.not_removed", state_file=str(path), error=str(err))
 
     def reconcile_inventory(
         self,

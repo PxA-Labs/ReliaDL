@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -22,10 +24,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
+import structlog
+
+from reliadl._version import __version__
 from reliadl.adapters.proxy_adapter import ProxyConfig, ProxyTunnel
 from reliadl.config import format_size, get_download_config, parse_size
 from reliadl.download_engine import DownloadEngine
-from reliadl.exceptions import DownloadCancelledError, ReliaDLError
+from reliadl.exceptions import (
+    DownloadCancelledError,
+    ReliaDLError,
+    StateCorruptedError,
+    StateNotFoundError,
+    StorageError,
+)
+from reliadl.fs import is_file
 from reliadl.hash_verifier import StreamingHashVerifier, compute_file_hash, constant_time_compare
 from reliadl.logger import configure_logger, get_logger
 from reliadl.manifest import (
@@ -44,14 +56,14 @@ from reliadl.manifest import (
     private_key_to_pem,
     public_key_to_pem,
 )
-from reliadl.models import DownloadConfig, DownloadResult, ProgressReport
-from reliadl.state_manager import StateManager
+from reliadl.models import DownloadConfig, DownloadResult
+from reliadl.progress_display import ProgressDisplay, create_progress_display
+from reliadl.scheduling import SchedulingPolicy, alternative_mirrors
+from reliadl.session_commands import MALFORMED, load_state_readonly, run_clean, run_status, state_report
+from reliadl.session_lock import blocked_directory
+from reliadl.telemetry import DownloadMetrics, MetricsServer
 
 logger = get_logger("reliadl.cli")
-
-# Semantic version following https://semver.org
-__version__ = "0.3.0"
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Benchmark Command Implementation
@@ -228,92 +240,107 @@ def run_probe(args: argparse.Namespace) -> int:
 def run_inspect_state(args: argparse.Namespace) -> int:
     """
     Inspect, audit, and diagnose .state checkpoint files or .cgmanifest catalogs
-    without initiating transfers.
+    without initiating transfers or modifying anything on disk.
     """
     target_path = Path(args.state_file)
-    if not target_path.exists():
-        print(f"[ERROR] Specified state file or manifest does not exist: {target_path}")
+    as_json = getattr(args, "json", False)
+    # With --json, stdout is reserved for the report itself.
+    error_stream = sys.stderr if as_json else sys.stdout
+
+    def fail(message: str) -> int:
+        print(f"[ERROR] {message}", file=error_stream)
         return 1
 
-    as_json = getattr(args, "json", False)
+    # The suffix decides first: a checkpoint for "my_manifest.bin" is a state file.
+    name = target_path.name.lower()
+    is_manifest = not name.endswith((".state", ".state.bak")) and (
+        target_path.suffix.lower() == ".cgmanifest" or "manifest" in name
+    )
+    backup_path = target_path.with_name(f"{target_path.name}.bak")
+    try:
+        missing = not is_file(target_path) and (is_manifest or not is_file(backup_path))
+    except StorageError as err:
+        return fail(err.message)
+    if missing:
+        blocked = blocked_directory(target_path.parent)
+        if blocked:
+            return fail(blocked.message)
+        return fail(f"Specified state file or manifest does not exist: {target_path}")
 
     # Inspect Manifest (.cgmanifest / .json)
-    if target_path.suffix.lower() == ".cgmanifest" or "manifest" in target_path.name.lower():
+    if is_manifest:
         try:
             manifest = load_manifest(target_path)
-            if as_json:
-                print(manifest.to_json())
-                return 0
+        except (ReliaDLError, *MALFORMED) as e:
+            return fail(f"Failed to parse manifest {target_path}: {e}")
 
-            print("======================================================================")
-            print(" RELIADL CHUNKGUARD MANIFEST DIAGNOSTIC AUDIT")
-            print("======================================================================")
-            print(f"File Path        : {target_path}")
-            print(f"Manifest Version : {manifest.manifest_version}")
-            print(f"Filename         : {manifest.artifact_metadata.filename}")
-            print(f"File Size        : {manifest.artifact_metadata.file_size_bytes:,} bytes ({format_size(manifest.artifact_metadata.file_size_bytes)})")
-            print(f"SHA-256 Digest   : {manifest.artifact_metadata.file_hash_sha256}")
-            if manifest.chunking_topology.merkle_tree_root:
-                print(f"Merkle Tree Root : {manifest.chunking_topology.merkle_tree_root}")
-            print(f"Total Chunks     : {len(manifest.chunks)}")
-            print(f"Mirrors          : {len(manifest.mirrors)}")
-            print(f"Signed           : {manifest.is_signed}")
-            print("======================================================================\n")
+        if as_json:
+            print(manifest.to_json())
             return 0
-        except Exception as e:
-            print(f"[WARN] Failed to parse as ChunkGuard manifest: {e}. Falling back to state inspect.")
+
+        print("======================================================================")
+        print(" RELIADL CHUNKGUARD MANIFEST DIAGNOSTIC AUDIT")
+        print("======================================================================")
+        print(f"File Path        : {target_path}")
+        print(f"Manifest Version : {manifest.manifest_version}")
+        print(f"Filename         : {manifest.artifact_metadata.filename}")
+        print(f"File Size        : {manifest.artifact_metadata.file_size_bytes:,} bytes ({format_size(manifest.artifact_metadata.file_size_bytes)})")
+        print(f"SHA-256 Digest   : {manifest.artifact_metadata.file_hash_sha256}")
+        if manifest.chunking_topology.merkle_tree_root:
+            print(f"Merkle Tree Root : {manifest.chunking_topology.merkle_tree_root}")
+        print(f"Total Chunks     : {len(manifest.chunks)}")
+        print(f"Mirrors          : {len(manifest.mirrors)}")
+        print(f"Signed           : {manifest.is_signed}")
+        print("======================================================================\n")
+        return 0
 
     # Inspect Download State (.state)
     try:
-        # StateManager has no snapshot(); it loads a DownloadState. The previous
-        # code called a method that does not exist, so this command failed every
-        # time it was run -- the broad except below reported it as a parse error.
-        state = StateManager().load(target_path)
-        completed = state.completed_chunks
+        state, recovered = load_state_readonly(target_path)
+        data = state_report(target_path, state, recovered)
+    except StateNotFoundError:
+        return fail(f"State file not found and no usable backup exists: {target_path}")
+    except StateCorruptedError as e:
+        return fail(f"State file is corrupted or incompatible: {e}")
+    except StorageError as e:
+        return fail(f"Unable to read state file: {e}")
+    except MALFORMED as e:
+        return fail(f"State file is incompatible with this ReliaDL version: {target_path}: {e}")
 
-        data: dict[str, Any] = {
-            "target_path": state.target_path,
-            "file_size": state.file_size,
-            "status": state.status.value,
-            "total_chunks": state.total_chunks,
-            "completed_chunks": len(completed),
-            "pending_chunks": len(state.pending_chunks),
-            "failed_chunks": len(state.failed_chunks),
-            "bytes_downloaded": sum(c.size for c in completed),
-            "url": state.url,
-            # str() rather than the datetime itself: this dict is also emitted
-            # as JSON, and datetime is not serializable.
-            "created_at": str(state.created_at),
-            "updated_at": str(state.updated_at),
-        }
-
-        if as_json:
-            print(json.dumps(data, indent=2))
-            return 0
-
-        file_size = int(data["file_size"])
-        bytes_dl = int(data["bytes_downloaded"])
-        pct = (bytes_dl / file_size * 100.0) if file_size > 0 else 0.0
-
-        print("======================================================================")
-        print(" RELIADL STATE CHECKPOINT DIAGNOSTIC AUDIT")
-        print("======================================================================")
-        print(f"State Path       : {target_path}")
-        print(f"Target Artifact  : {data['target_path']}")
-        print(f"Status           : {data['status']}")
-        print(f"Artifact Size    : {file_size:,} bytes ({format_size(file_size)})")
-        print(f"Bytes Complete   : {bytes_dl:,} bytes ({pct:.1f}%)")
-        print(f"Total Chunks     : {data['total_chunks']}")
-        print(f"Completed Chunks : {data['completed_chunks']} / {data['total_chunks']}")
-        print(f"Pending Chunks   : {data['pending_chunks']}")
-        print(f"Failed Chunks    : {data['failed_chunks']}")
-        print(f"Source URL       : {data['url']}")
-        print(f"Last Updated     : {data['updated_at']}")
-        print("======================================================================\n")
+    if as_json:
+        print(json.dumps(data, indent=2))
         return 0
-    except Exception as e:
-        print(f"[ERROR] Failed to inspect state file: {e}")
-        return 1
+
+    file_size = data["file_size"]
+    bytes_dl = data["bytes_downloaded"]
+    bytes_total = data["bytes_total"]
+    pct = (bytes_dl / bytes_total * 100.0) if bytes_total > 0 else 0.0
+
+    print("======================================================================")
+    print(" RELIADL STATE CHECKPOINT DIAGNOSTIC AUDIT")
+    print("======================================================================")
+    print(f"State Path       : {target_path}")
+    if data["recovered_from_backup"]:
+        print("Recovery         : Primary state unusable; showing backup (nothing modified)")
+    print(f"Target Artifact  : {data['target_path']}")
+    print(f"Status           : {data['status']}")
+    print(f"Artifact Size    : {file_size:,} bytes ({format_size(file_size)})")
+    print(f"Bytes Complete   : {bytes_dl:,} / {bytes_total:,} bytes ({pct:.1f}%)")
+    print(f"Total Chunks     : {data['total_chunks']}")
+    print(f"Completed Chunks : {data['completed_chunks']} / {data['total_chunks']}")
+    print(f"Pending Chunks   : {data['pending_chunks']}")
+    print(f"Failed Chunks    : {data['failed_chunks']}")
+    print(f"Abandoned Chunks : {data['abandoned_chunks']}")
+    print(f"Retries          : {data['retry_count']}")
+    print(f"Source URL       : {data['url']}")
+    print(f"Created At       : {data['created_at']}")
+    print(f"Last Updated     : {data['updated_at']}")
+    if data["failures"]:
+        print("Failure Details  :")
+        for failure in data["failures"]:
+            print(f"  Chunk {failure['chunk_index']}: {failure['message']}")
+    print("======================================================================\n")
+    return 0
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -646,30 +673,31 @@ def run_top(args: argparse.Namespace) -> int:
 
     url = f"http://localhost:{port}/metrics"
 
-    def fetch_and_print() -> None:
+    def fetch_and_print() -> bool:
+        """Print what the server reports; say so, and nothing else, if it does not answer."""
+        stamp = time.strftime("%H:%M:%S")
         try:
             req = urllib.request.Request(url, headers={"User-Agent": f"ReliaDL-Top/{__version__}"})
             with urllib.request.urlopen(req, timeout=3.0) as resp:
                 content = resp.read().decode("utf-8", errors="ignore")
-                lines = [line for line in content.splitlines() if not line.startswith("#") and line.strip()]
+        except urllib.error.HTTPError as err:
+            print(f"[{stamp}] No metrics: {url} answered HTTP {err.code}.")
+            return False
+        except (OSError, http.client.HTTPException) as err:  # URLError is an OSError
+            print(f"[{stamp}] Metrics server offline at {url} ({getattr(err, 'reason', err)}).")
+            return False
+        lines = [line for line in content.splitlines() if not line.startswith("#") and line.strip()]
+        print(f"[{stamp}] Active Telemetry Metrics Snapshot ({len(lines)} metrics):")
+        print("----------------------------------------------------------------------")
+        for line in lines[:15]:
+            print(f"  {line}")
+        if len(lines) > 15:
+            print(f"  ... (+{len(lines) - 15} more telemetry counters)")
+        return True
 
-                print(f"[{time.strftime('%H:%M:%S')}] Active Telemetry Metrics Snapshot ({len(lines)} metrics):")
-                print("----------------------------------------------------------------------")
-                for line in lines[:15]:
-                    print(f"  {line}")
-                if len(lines) > 15:
-                    print(f"  ... (+{len(lines) - 15} more telemetry counters)")
-        except urllib.error.URLError:
-            # Fallback simulated metrics display if metrics server is offline
-            print(f"[{time.strftime('%H:%M:%S')}] Metrics Server offline at {url}.")
-            print("  Active Downloads      : 0")
-            print("  Aggregate Throughput  : 0.00 MB/s")
-            print("  Total Bytes Delivered : 0 bytes")
-            print("  Token Bucket Status   : 10.0 MB/s capacity")
-
-    fetch_and_print()
+    answered = fetch_and_print()
     if once:
-        return 0
+        return 0 if answered else 1
 
     print("\nPress Ctrl+C to stop real-time monitoring dashboard...")
     try:
@@ -782,23 +810,54 @@ def _engine_config(args: argparse.Namespace) -> DownloadConfig:
     )
 
 
-def _print_progress(report: ProgressReport) -> None:
-    """Render a single self-overwriting progress line on an interactive stderr."""
-    eta = report.estimated_remaining_seconds
-    line = (
-        f"\r{report.percentage:6.2f}%  "
-        f"{format_size(report.downloaded_bytes)} / {format_size(report.total_bytes)}  "
-        f"{format_size(int(report.current_speed_bps))}/s  "
-        f"chunks {report.chunks_complete}/{report.total_chunks}  "
-        f"ETA {f'{eta:.0f}s' if eta is not None else '--'}   "
-    )
-    sys.stderr.write(line)
-    sys.stderr.flush()
+def _scheduling_conflict(args: argparse.Namespace, config: DownloadConfig) -> Optional[str]:
+    """
+    Name a flag on this command line that cannot do anything, if there is one.
+
+    Only explicit flags are rejected. The same settings from a config file may be
+    shared defaults, so the engine warns about those instead.
+    """
+    if (args.adaptive_mirrors or args.mirror) and not alternative_mirrors(args.url, config.mirrors):
+        flag = "--mirror" if args.mirror else "--adaptive-mirrors"
+        return (
+            f"{flag} has no effect without a second source: pass --mirror URL with an address "
+            "other than --url (mirrors listed inside a manifest are not used)."
+        )
+    if config.manifest_path:
+        for given, flag in ((args.adaptive_chunks, "--adaptive-chunks"), (args.chunk_size, "--chunk-size")):
+            if given:
+                return f"{flag} cannot be combined with a manifest, which fixes the chunk boundaries."
+    return None
+
+
+def _print_policy(policy: SchedulingPolicy) -> None:
+    print(f"[INFO] Scheduling: {policy.describe()}")
+    for warning in policy.warnings:
+        print(f"[WARN] {warning}")
+
+
+def _metrics_server(
+    port: Optional[int],
+) -> tuple[Optional[DownloadMetrics], contextlib.AbstractContextManager[Any]]:
+    """
+    Metrics for one download, and the server to close when the command ends.
+
+    Bound here, so that a port that cannot be had stops the command before
+    anything is downloaded.
+    """
+    if port is None:
+        return None, contextlib.nullcontext()
+    metrics = DownloadMetrics()
+    server = MetricsServer(metrics.registry, port=port).start()
+    # Flushed: whoever asked for port 0 is waiting to read which one it got.
+    print(f"[INFO] Metrics: {server.url}", flush=True)
+    return metrics, server
 
 
 def _run_engine_session(
     engine: DownloadEngine,
     session: Callable[[], Awaitable[DownloadResult]],
+    display: ProgressDisplay,
 ) -> int:
     """Run a download session, turning SIGINT/SIGTERM into a checkpointed stop."""
 
@@ -813,33 +872,57 @@ def _run_engine_session(
                 # Windows event loops have no signal handlers; Ctrl+C there
                 # cancels the session task, which checkpoints the same way.
                 pass
+
+        async def keep_display_current() -> None:
+            while True:
+                await asyncio.sleep(0.5)
+                display.tick()
+
+        ticker = asyncio.create_task(keep_display_current())
         try:
             return await session()
         finally:
+            ticker.cancel()
             for sig in installed:
                 loop.remove_signal_handler(sig)
 
     try:
-        result = asyncio.run(runner())
+        # Closed before any message below is printed, however the session ends.
+        with display:
+            result = asyncio.run(runner())
     except DownloadCancelledError as err:
         print(f"\n[INFO] {err.message}")
         return 130
     except KeyboardInterrupt:
-        print("\n[INFO] Download interrupted; state saved for 'reliadl resume'.")
+        policy = engine.scheduling_policy
+        if policy is not None and policy.single_stream:
+            print("\n[INFO] Download interrupted; a single-stream download cannot be resumed.")
+        elif engine.save_failure:
+            print(f"\n[ERROR] Download interrupted, and its state could not be saved: {engine.save_failure.message}")
+            if engine.state_saved:
+                print("[INFO] 'reliadl resume' continues from the last state that was saved.")
+            return 1
+        elif engine.state_saved:
+            print("\n[INFO] Download interrupted; state saved for 'reliadl resume'.")
+        else:
+            print("\n[INFO] Download interrupted before this run had saved any state.")
         return 130
     except ReliaDLError as err:
         print(f"\n[ERROR] {err.message}")
         return 1
-    finally:
-        if sys.stderr.isatty():
-            sys.stderr.write("\n")
 
     print(f"[SUCCESS] Saved {format_size(result.file_size)} to: {result.output_path}")
     if result.file_hash:
         status = "verified" if result.is_verified else "computed"
         print(f"SHA-256 ({status}): {result.file_hash}")
+    if not result.completeness_confirmed:
+        print(
+            "[WARN] Completeness not confirmed: the server sent no length, so a transfer that was "
+            "cut short could look the same. Pass --expected-hash to check the file."
+        )
+    transfer = "Single stream" if result.single_stream else f"{result.total_chunks} chunks"
     print(
-        f"[INFO] {result.total_chunks} chunks in {result.elapsed_seconds:.2f}s "
+        f"[INFO] {transfer} in {result.elapsed_seconds:.2f}s "
         f"({format_size(int(result.average_speed_bps))}/s, {result.chunks_retried} retried)"
     )
     return 0
@@ -849,7 +932,7 @@ def run_download(args: argparse.Namespace) -> int:
     """Execute high-speed chunked parallel file download."""
     url = args.url
     output = Path(args.output)
-    print(f"[INFO] Initiating parallel download from: {url}")
+    print(f"[INFO] Initiating download from: {url}")
     print(f"[INFO] Target output path: {output}")
 
     try:
@@ -857,16 +940,37 @@ def run_download(args: argparse.Namespace) -> int:
     except (ReliaDLError, ValueError) as err:
         print(f"[ERROR] Invalid configuration: {err}")
         return 1
+    conflict = _scheduling_conflict(args, config)
+    if conflict:
+        print(f"[ERROR] {conflict}")
+        return 1
 
-    engine = DownloadEngine(config, progress_callback=_print_progress if sys.stderr.isatty() else None)
-    return _run_engine_session(engine, lambda: engine.download(url, output, expected_hash=args.expected_hash))
+    try:
+        metrics, server = _metrics_server(args.metrics_port)
+    except ReliaDLError as err:
+        print(f"[ERROR] {err.message}")
+        return 1
+    with server:
+        display = create_progress_display()
+        engine = DownloadEngine(
+            config, progress_callback=display.update, policy_callback=_print_policy, metrics=metrics
+        )
+        return _run_engine_session(
+            engine, lambda: engine.download(url, output, expected_hash=args.expected_hash), display
+        )
 
 
 def run_resume(args: argparse.Namespace) -> int:
     """Resume an interrupted download from state file."""
     state_file = Path(args.state_file)
-    if not state_file.exists():
-        print(f"[ERROR] State file not found: {state_file}")
+    try:
+        found = is_file(state_file)
+    except StorageError as err:
+        print(f"[ERROR] {err.message}")
+        return 1
+    if not found:
+        blocked = blocked_directory(state_file.parent)
+        print(f"[ERROR] {blocked.message if blocked else f'State file not found: {state_file}'}")
         return 1
     print(f"[INFO] Resuming transfer session from state file: {state_file}")
 
@@ -876,8 +980,20 @@ def run_resume(args: argparse.Namespace) -> int:
         print(f"[ERROR] Invalid configuration: {err}")
         return 1
 
-    engine = DownloadEngine(config, progress_callback=_print_progress if sys.stderr.isatty() else None)
-    return _run_engine_session(engine, lambda: engine.resume(state_file))
+    def report(policy: SchedulingPolicy) -> None:
+        _print_policy(policy)
+        if args.chunk_size is not None and (policy.layout_final or not policy.adaptive_chunks):
+            print("[WARN] --chunk-size has no effect: the chunk layout in the state file is kept.")
+
+    try:
+        metrics, server = _metrics_server(args.metrics_port)
+    except ReliaDLError as err:
+        print(f"[ERROR] {err.message}")
+        return 1
+    with server:
+        display = create_progress_display()
+        engine = DownloadEngine(config, progress_callback=display.update, policy_callback=report, metrics=metrics)
+        return _run_engine_session(engine, lambda: engine.resume(state_file), display)
 
 
 def run_verify(args: argparse.Namespace) -> int:
@@ -906,12 +1022,34 @@ def run_verify(args: argparse.Namespace) -> int:
 # CLI Parser Definition & Main Dispatcher
 # ─────────────────────────────────────────────────────────────────────────────
 
+class _RemovedFlag(argparse.Action):
+    """Fail with the replacement's name instead of argparse's "unrecognized arguments"."""
+
+    def __init__(self, option_strings: Sequence[str], dest: str, replacement: str, **kwargs: Any) -> None:
+        super().__init__(option_strings, dest, nargs=0, help=argparse.SUPPRESS, **kwargs)
+        self.replacement = replacement
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: Optional[str] = None,
+    ) -> None:
+        parser.error(f"{option_string} was removed; use {self.replacement}")
+
+
 def _add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     """Options shared by the commands that drive the download engine."""
     parser.add_argument("--workers", "-j", type=int, help="Parallel connections (1-32, default from config: 4)")
     parser.add_argument("--chunk-size", help="Chunk size, e.g. 8MB (1MB-256MB)")
     parser.add_argument("--limit-rate", help="Bandwidth cap per second, e.g. 10MB (0 = unlimited)")
     parser.add_argument("--config", help="Path to a ReliaDL YAML configuration file")
+    parser.add_argument(
+        "--metrics-port",
+        type=int,
+        help="Serve Prometheus metrics on 127.0.0.1 at this port while downloading (0 picks a free port)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -947,6 +1085,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="URL",
         help="Additional URL serving the same payload; repeatable. Implies --adaptive-mirrors",
     )
+    p_dl.add_argument("--adachunk", action=_RemovedFlag, replacement="--adaptive-chunks")
+    p_dl.add_argument("--whittle", action=_RemovedFlag, replacement="--adaptive-mirrors with --mirror URL")
     p_dl.add_argument("--expected-hash", "--sha256", dest="expected_hash", help="Expected SHA-256 of the whole file")
     p_dl.add_argument(
         "--manifest",
@@ -954,8 +1094,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Signed .cgmanifest describing the chunk partition. When it carries "
             "per-sub-block digests, a corrupt chunk is abandoned at the first bad "
-            "64 KB block and only the remainder is re-fetched. Adopting the "
-            "manifest's partition disables --adaptive-chunks."
+            "64 KB block and only the remainder is re-fetched. The manifest fixes "
+            "the partition, so it cannot be combined with --adaptive-chunks or --chunk-size."
         ),
     )
     _add_engine_arguments(p_dl)
@@ -1024,9 +1164,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe.add_argument("--timeout", default=10.0, type=float, help="Probe timeout in seconds")
 
     # 3. inspect-state
-    p_insp = subparsers.add_parser("inspect-state", help="Inspect .state checkpoint files or .cgmanifest catalogs")
+    p_insp = subparsers.add_parser(
+        "inspect-state", help="Full diagnostic report of one .state file or .cgmanifest catalog"
+    )
     p_insp.add_argument("--state-file", required=True, help="Path to .state or .cgmanifest file")
     p_insp.add_argument("--json", action="store_true", help="Output diagnostic report in JSON format")
+
+    p_status = subparsers.add_parser(
+        "status",
+        help="Short summary of saved download sessions, by output file or directory",
+        description="Short, read-only summary of a download's saved session, or of every session "
+        "saved for files in a directory. For the full report on a state file use inspect-state.",
+    )
+    p_status.add_argument("path", nargs="?", default=".", help="Output file or directory (default: .)")
+
+    p_clean = subparsers.add_parser(
+        "clean",
+        help="Remove an abandoned download's state and .part files (dry run without --yes)",
+        description="Remove the state file, its backup and the .part file of one download. The "
+        "finished output is never touched. Without --yes it only lists what would be removed.",
+    )
+    p_clean.add_argument("target", help="Output file of the download, as given to --output")
+    p_clean.add_argument("--yes", action="store_true", help="Delete; the default is a dry run")
 
     # 4. doctor
     subparsers.add_parser("doctor", help="Audit local system environment and storage capabilities")
@@ -1045,6 +1204,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _plain_logs_unless_color_terminal() -> None:
+    """structlog's default renderer writes colour codes even into pipes and dumb terminals."""
+    if structlog.is_configured():
+        return
+    dumb = os.environ.get("TERM", "").lower() in ("dumb", "unknown")
+    if sys.stdout.isatty() and not dumb and not os.environ.get("NO_COLOR"):
+        return
+    processors = structlog.get_config()["processors"][:-1]
+    structlog.configure(processors=[*processors, structlog.dev.ConsoleRenderer(colors=False)])
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
@@ -1052,6 +1222,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.verbose:
         configure_logger(level="DEBUG")
+    elif getattr(args, "json", False):
+        # Unconfigured structlog prints to stdout, which would corrupt the JSON.
+        # Configuring it routes records to stderr.
+        configure_logger(level="WARNING")
+    elif args.command in ("download", "resume"):
+        _plain_logs_unless_color_terminal()
 
     if not args.command:
         parser.print_help()
@@ -1064,6 +1240,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "benchmark": run_benchmark,
         "probe": run_probe,
         "inspect-state": run_inspect_state,
+        "status": run_status,
+        "clean": run_clean,
         "manifest": run_manifest,
         "doctor": run_doctor,
         "top": run_top,

@@ -37,8 +37,10 @@ class TestPackagingManifests(unittest.TestCase):
 
     def test_winget_manifests_validity(self) -> None:
         """Validate YAML syntax and required fields in WinGet manifests."""
-        winget_dir = self.repo_root / "packaging" / "winget" / "manifests" / "p" / "PxA-Labs" / "ReliaDL" / "0.3.0"
-        self.assertTrue(winget_dir.exists(), f"WinGet manifest dir missing: {winget_dir}")
+        package_dir = self.repo_root / "packaging" / "winget" / "manifests" / "p" / "PxA-Labs" / "ReliaDL"
+        version_dirs = [path for path in package_dir.iterdir() if path.is_dir()]
+        self.assertTrue(version_dirs, f"No WinGet manifest versions under {package_dir}")
+        winget_dir = max(version_dirs, key=lambda path: tuple(int(part) for part in path.name.split(".")))
 
         version_file = winget_dir / "PxA-Labs.ReliaDL.yaml"
         installer_file = winget_dir / "PxA-Labs.ReliaDL.installer.yaml"
@@ -50,7 +52,6 @@ class TestPackagingManifests(unittest.TestCase):
                 data = yaml.safe_load(fh)
                 self.assertIsInstance(data, dict)
                 self.assertEqual(data.get("PackageIdentifier"), "PxA-Labs.ReliaDL")
-                self.assertEqual(data.get("PackageVersion"), "0.3.0")
 
     def test_scoop_manifest_validity(self) -> None:
         """Validate Scoop JSON manifest."""
@@ -60,7 +61,6 @@ class TestPackagingManifests(unittest.TestCase):
         with open(scoop_file, "r", encoding="utf-8") as fh:
             data = json.load(fh)
             self.assertIsInstance(data, dict)
-            self.assertEqual(data.get("version"), "0.3.0")
             self.assertIn("architecture", data)
             self.assertIn("64bit", data["architecture"])
             self.assertIn("url", data["architecture"]["64bit"])

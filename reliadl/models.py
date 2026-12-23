@@ -7,6 +7,7 @@ results, and system configuration.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -271,6 +272,19 @@ class DownloadStatistics:
         return cls(**data)
 
 
+def _finite_number(text: str) -> float:
+    """
+    Parse a JSON number for a state file, refusing infinity and NaN.
+
+    ``1e999`` parses to infinity, which is accepted here and only fails later,
+    as an OverflowError, wherever a size is turned into an integer.
+    """
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"not a finite number: {text[:40]}")
+    return value
+
+
 @dataclass
 class DownloadState:
     """
@@ -294,6 +308,9 @@ class DownloadState:
     chunks: list[ChunkState] = field(default_factory=list)
     statistics: Optional[DownloadStatistics] = None
     version: str = "1.0.0"
+    # Scheduling settings the session ran with, so that resume can restore them.
+    # None for a default session.
+    scheduling: Optional[dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         """Default output_path to target_path when not explicitly provided."""
@@ -339,7 +356,7 @@ class DownloadState:
 
     def to_dict(self) -> dict[str, Any]:
         """Convert download state to a JSON-compatible dictionary."""
-        return {
+        data = {
             "version": self.version,
             "download_id": self.download_id,
             "url": self.url,
@@ -356,6 +373,11 @@ class DownloadState:
             "chunks": [chunk.to_dict() for chunk in self.chunks],
             "statistics": self.statistics.to_dict() if self.statistics else None,
         }
+        # Written only when a policy was in use: releases before this field
+        # existed reject unknown keys, so a default session stays readable by them.
+        if self.scheduling:
+            data["scheduling"] = self.scheduling
+        return data
 
     def to_json(self, indent: int = 2) -> str:
         """Serialize state to formatted JSON string."""
@@ -383,12 +405,62 @@ class DownloadState:
         if "statistics" in data_copy and isinstance(data_copy["statistics"], dict):
             data_copy["statistics"] = DownloadStatistics.from_dict(data_copy["statistics"])
 
-        return cls(**data_copy)
+        state = cls(**data_copy)
+        state._check_types()
+        return state
+
+    def _check_types(self) -> None:
+        """Refuse a loaded state whose values would only fail where they are used."""
+        optional_text = (str, type(None))
+        expected: list[tuple[object, Any]] = [
+            (self.download_id, str),
+            (self.url, str),
+            (self.target_path, str),
+            (self.output_path, str),
+            (self.file_size, int),
+            (self.chunk_size, int),
+            (self.hash_algorithm, str),
+            (self.expected_file_hash, optional_text),
+            (self.etag, optional_text),
+            (self.created_at, datetime),
+            (self.updated_at, datetime),
+            (self.status, DownloadStatus),
+            (self.chunks, list),
+            (self.statistics, (DownloadStatistics, type(None))),
+        ]
+        for chunk in self.chunks if isinstance(self.chunks, list) else ():
+            expected += [
+                (chunk.index, int),
+                (chunk.start_byte, int),
+                (chunk.end_byte, int),
+                (chunk.status, ChunkStatus),
+                (chunk.computed_hash, optional_text),
+                (chunk.expected_hash, optional_text),
+            ]
+        if self.scheduling is not None:
+            expected.append((self.scheduling, dict))
+        if isinstance(self.scheduling, dict):  # resume reads each of these
+            mirrors = self.scheduling.get("mirrors", [])
+            expected += [
+                (mirrors, list),
+                (self.scheduling.get("manifest_path"), optional_text),
+                (self.scheduling.get("adaptive_chunk_sizing", False), bool),
+                (self.scheduling.get("adaptive_mirror_routing", False), bool),
+            ]
+            expected += [(m, str) for m in (mirrors if isinstance(mirrors, list) else ())]
+        for value, kind in expected:
+            # A boolean passes for an int, and reads as a size of one.
+            if not isinstance(value, kind) or (kind is int and isinstance(value, bool)):
+                raise TypeError(f"state holds {value!r:.40}, a {type(value).__name__}, in the wrong place")
+        if "\0" in self.target_path + (self.output_path or ""):
+            raise ValueError("state holds a path with a null byte")
 
     @classmethod
     def from_json(cls, json_str: str) -> DownloadState:
         """Construct DownloadState instance from JSON string."""
-        return cls.from_dict(json.loads(json_str))
+        return cls.from_dict(
+            json.loads(json_str, parse_float=_finite_number, parse_constant=_finite_number)
+        )
 
 
 @dataclass(frozen=True)
@@ -405,6 +477,12 @@ class DownloadResult:
     elapsed_seconds: float = 0.0
     average_speed_bps: float = 0.0
     download_id: str = ""
+    # The server could not serve byte ranges, so the file came over one connection
+    # (and counts as a single chunk above).
+    single_stream: bool = False
+    # False when nothing but the end of the stream says that the file is whole: the
+    # server declared no length and there was no hash to check it against.
+    completeness_confirmed: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize DownloadResult to dictionary."""
@@ -438,13 +516,15 @@ class ProgressReport:
     Point-in-time progress telemetry snapshot for callbacks and monitoring.
 
     Emitted at intervals configured by progress_update_interval_seconds.
+    ``total_bytes`` and ``percentage`` are None while the server has not said how
+    large the file is; the final report of a finished download always has both.
     """
 
     download_id: str
     timestamp: datetime
-    total_bytes: int
+    total_bytes: Optional[int]
     downloaded_bytes: int
-    percentage: float
+    percentage: Optional[float]
     total_chunks: int
     chunks_complete: int
     chunks_in_progress: int
@@ -455,6 +535,9 @@ class ProgressReport:
     elapsed_seconds: float
     estimated_remaining_seconds: Optional[float] = None
     active_workers: int = 0
+    # One character per planned chunk in file order: "#" complete, ">" being
+    # fetched or verified, "." waiting, "x" failed.
+    chunk_map: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize ProgressReport to dictionary."""

@@ -244,6 +244,41 @@ Mitigation:
 | **GDPR** | Data protection | No PII stored; downloads are user-initiated; logs contain no PII |
 
 
+---
+
+## 7. Incident Record
+
+### 7.1 Mem0 API key committed to `docs/agents.md` ([#139](https://github.com/PxA-Labs/ReliaDL/issues/139))
+
+> **Revocation is NOT confirmed.** Treat the key as live and compromised until the owner of the Mem0 account has revoked it. The key has not been tested, and whether anyone has used it is unknown.
+
+A Mem0 API key was committed on 2026-08-16 (commit `ac4f776`) and removed from the file by commit `13b6aab` (dated 2026-10-13). The repository is public. History has not been rewritten, and rewriting it would not reach copies already made, so revoking the key is the only fix.
+
+Checked on 2026-12-22:
+
+| Location | Contains the key |
+|---|---|
+| Current `master` | No |
+| History of `master` | Yes, `docs/agents.md` |
+| Tags `v0.1.0`, `v0.2.0`, `v0.2.1`, `v0.3.0`, including GitHub's "Source code" archives of them | Yes, `docs/agents.md` |
+| Current files of 20 other branches on GitHub | Yes |
+| Current `gh-pages` (the published site's branch) | No |
+| History of `gh-pages` (12 commits) | Yes, `agents/index.html` and `search/search_index.json` |
+| Wheels and source archives of 0.1.0 to 0.3.0, as uploaded to GitHub releases and to PyPI | No |
+
+Not checked: forks, GitHub's pull request refs, existing clones, and third-party caches or search indexes.
+
+### 7.2 Prevention
+
+| Control | What it covers |
+|---|---|
+| `.github/workflows/secret-scan.yml` | gitleaks over the working tree, every commit reachable from the checked-out one, and the contents of the built wheel and source archive; runs on every pull request and on pushes to `master` |
+| `.gitleaks.toml` | The gitleaks default rules plus a Mem0 key rule |
+| `.gitleaksignore` | Fingerprints (`commit:file:rule:line`, no values) of the findings above, so that only new ones fail the scan |
+| `scripts/check_secrets.py` | Local check of tracked files for Mem0 keys; needs only Python and git |
+
+A scanner only recognises the patterns it knows, and it runs after a commit has been pushed: a key that reaches GitHub must be revoked even if the scan caught it.
+
 <!-- Last reviewed: 2026-11-02 -->
 
 

@@ -12,8 +12,11 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from reliadl.exceptions import StateCorruptedError, StateNotFoundError
+from structlog.testing import capture_logs
+
+from reliadl.exceptions import StateCorruptedError, StateNotFoundError, StorageError
 from reliadl.models import (
     ChunkState,
     ChunkStatus,
@@ -253,6 +256,136 @@ class TestStateLifecycleAndCleanup(unittest.TestCase):
         self.assertFalse(state_path.is_file())
         self.assertFalse(bak_path.is_file())
         self.assertFalse(self.manager.exists(state_path))
+
+
+class TestRecoveryNeverLosesAGoodCopy(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "f.state"
+        self.backup = Path(tmp.name) / "f.state.bak"
+        self.manager = StateManager()
+        self.state = DownloadState(
+            download_id="keep-me", url="http://example.invalid/f",
+            target_path=str(Path(tmp.name) / "f"), file_size=10,
+        )
+        self.manager.save(self.state, self.path)
+        self.manager.save(self.state, self.path)
+        self.good = self.backup.read_bytes()
+
+    def damage(self) -> None:
+        self.path.write_bytes(b"\x00\xff damaged")
+
+    def test_recovery_repairs_the_primary_and_leaves_the_backup(self) -> None:
+        self.damage()
+        self.assertEqual(self.manager.load(self.path).download_id, "keep-me")
+        self.assertEqual(self.backup.read_bytes(), self.good)
+        self.assertEqual(self.manager.load(self.path, auto_recover=False).download_id, "keep-me")
+
+    def test_a_failed_write_back_still_returns_the_state_and_says_so(self) -> None:
+        for failing in ("os.fsync", "tempfile_open"):
+            with self.subTest(failing):
+                self.damage()
+                if failing == "os.fsync":
+                    fault = mock.patch("reliadl.state_manager.os.fsync", side_effect=OSError("full"))
+                else:
+                    fault = mock.patch("pathlib.Path.mkdir", side_effect=OSError("read-only"))
+                with fault, capture_logs() as logs:
+                    state = self.manager.load(self.path)
+                self.assertEqual(state.download_id, "keep-me")
+                self.assertIn("state.recovery_write_failed", [e["event"] for e in logs])
+                self.assertEqual(self.backup.read_bytes(), self.good)
+
+    def test_saving_over_a_damaged_primary_keeps_the_good_backup(self) -> None:
+        self.damage()
+        with mock.patch("reliadl.state_manager.os.fsync", side_effect=OSError("full")):
+            with self.assertRaises(StorageError):
+                self.manager.save(self.state, self.path)
+        self.assertEqual(self.backup.read_bytes(), self.good)
+        self.manager.save(self.state, self.path)
+        self.assertEqual(self.backup.read_bytes(), self.good)
+
+    def test_a_rotation_that_fails_half_way_leaves_the_old_backup(self) -> None:
+        def half_copy(source: object, destination: object) -> None:
+            Path(str(destination)).write_bytes(b'{"down')
+            raise OSError("disk full")
+
+        with mock.patch("reliadl.state_manager.shutil.copy2", half_copy):
+            self.manager.save(self.state, self.path)
+
+        self.assertEqual(self.backup.read_bytes(), self.good)
+        self.assertEqual(self.manager.load(self.path, auto_recover=False).download_id, "keep-me")
+        self.assertEqual(sorted(p.name for p in self.path.parent.iterdir()), ["f.state", "f.state.bak"])
+
+
+class TestWriteInPlace(unittest.TestCase):
+    """What save() may do when the atomic rename onto the primary fails."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "f.state"
+        self.backup = Path(tmp.name) / "f.state.bak"
+        self.state = DownloadState(
+            download_id="old", url="http://example.invalid/f",
+            target_path=str(Path(tmp.name) / "f"), file_size=10,
+        )
+        StateManager().save(self.state, self.path)
+        StateManager().save(self.state, self.path)
+        self.state.download_id = "new"
+
+    def rename_fails(self):  # type: ignore[no-untyped-def]
+        real = os.replace
+
+        def replace(source: object, destination: object) -> None:
+            if str(destination).endswith(".state"):
+                raise PermissionError("file in use")
+            real(source, destination)  # type: ignore[arg-type]
+
+        return mock.patch("reliadl.state_manager.os.replace", replace)
+
+    def saved(self, path: Path) -> str:
+        return StateManager().load(path, auto_recover=False).download_id
+
+    def assert_refused(self, manager: StateManager) -> None:
+        before = self.path.read_bytes()
+        with self.rename_fails(), self.assertRaises(StorageError):
+            manager.save(self.state, self.path)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_written_when_the_backup_was_just_taken_from_the_primary(self) -> None:
+        with self.rename_fails():
+            StateManager().save(self.state, self.path)
+        self.assertEqual((self.saved(self.path), self.saved(self.backup)), ("new", "old"))
+
+    def test_refused_when_the_backup_could_not_be_rotated(self) -> None:
+        with mock.patch("reliadl.state_manager.shutil.copy2", side_effect=OSError("full")):
+            self.assert_refused(StateManager())
+
+    def test_refused_when_backups_are_disabled(self) -> None:
+        self.assert_refused(StateManager(backup_enabled=False))
+
+    def test_written_over_an_unreadable_primary_beside_a_good_backup(self) -> None:
+        self.path.write_bytes(b"\x00\xff")
+        with self.rename_fails():
+            StateManager().save(self.state, self.path, rotate_backup=False)
+        self.assertEqual((self.saved(self.path), self.saved(self.backup)), ("new", "old"))
+
+    def test_refused_over_an_unreadable_primary_without_a_good_backup(self) -> None:
+        self.path.write_bytes(b"\x00\xff")
+        for content in (b"\x00", None):
+            with self.subTest(backup=content):
+                if content is None:
+                    self.backup.unlink()
+                else:
+                    self.backup.write_bytes(content)
+                self.assert_refused(StateManager())
+
+    def test_a_first_save_has_nothing_to_lose(self) -> None:
+        self.path.unlink()
+        with self.rename_fails():
+            StateManager().save(self.state, self.path)
+        self.assertEqual(self.saved(self.path), "new")
 
 
 if __name__ == "__main__":

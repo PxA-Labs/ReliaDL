@@ -75,13 +75,14 @@ structlog>=26.1.0         # Structured logging
 jsonschema>=4.26.0        # Manifest schema validation
 cryptography>=50.0.1      # Ed25519 manifest signatures
 httpx>=0.28.1             # HTTP client
+rich>=15.0.0              # Download progress display
 
 # Optional extras
 httpx[http2]              # `pip install reliadl[http2]`, for HTTP/2
 httpx[socks]              # `pip install reliadl[socks]`, for SOCKS5 proxies
 
-# The CLI uses stdlib argparse, disk I/O is offloaded with asyncio.to_thread,
-# and progress is printed directly; click, aiofiles and rich are not used.
+# The CLI uses stdlib argparse and disk I/O is offloaded with asyncio.to_thread;
+# click and aiofiles are not used.
 # This list mirrors requirements.txt -- change both together.
 ```
 
@@ -201,9 +202,9 @@ ReliaDL emits structured JSON logs that integrate with any log aggregation syste
 ### 4.2 Metrics for Dashboards
 
 [OBSERVABILITY.md](OBSERVABILITY.md) section 2.1 is the single source of truth
-for metric names and carries the current wiring status. In summary: six metrics
-are registered, all under the legacy `chunkguard_` namespace, all unlabelled,
-and the engine does not yet increment any of them — a scrape returns zeros.
+for metric names. In summary: six metrics are registered, all under the legacy
+`chunkguard_` namespace, all unlabelled. They are served while a download started
+with `--metrics-port` runs.
 
 | Metric | Type |
 |---|---|

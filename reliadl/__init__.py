@@ -5,6 +5,7 @@ Fault-tolerant, high-throughput chunked download engine.
 
 from __future__ import annotations
 
+from reliadl._version import __version__
 from reliadl.config import (
     apply_env_overrides,
     deep_merge,
@@ -78,6 +79,7 @@ from reliadl.exceptions import (
     StorageError,
     StoragePermissionError,
     SubBlockCorruptedError,
+    TargetBusyError,
     TimeoutError,
 )
 from reliadl.download_engine import (
@@ -153,6 +155,7 @@ from reliadl.manifest import (
 )
 
 __all__ = [
+    "__version__",
     # Enums & Models
     "ChunkStatus",
     "DownloadStatus",
@@ -190,6 +193,7 @@ __all__ = [
     "DiskFullError",
     "PermissionError",
     "StoragePermissionError",
+    "TargetBusyError",
     "AllocationError",
     "StateError",
     "StateNotFoundError",

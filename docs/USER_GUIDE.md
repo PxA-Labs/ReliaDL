@@ -272,7 +272,7 @@ reliadl download \
   --manifest "./release.cgmanifest"
 ```
 
-The manifest fixes the chunk boundaries, so `--adaptive-chunks` has no effect
+The manifest fixes the chunk boundaries, so `--adaptive-chunks` is rejected
 when one is supplied.
 
 ---

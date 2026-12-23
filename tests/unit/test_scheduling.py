@@ -173,7 +173,7 @@ class ResumeAlignmentTest(unittest.TestCase):
             adaptive_chunk_sizing=True,
             workers=4,
         )
-        resumed.advance_to(boundary)
+        resumed.advance_to(boundary, len(planned))
         following = resumed.plan_more(1)
         self.assertEqual(following[0].start_byte, boundary)
         self.assertEqual(following[0].index, len(planned))

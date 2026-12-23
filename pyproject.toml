@@ -1,10 +1,11 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+# 77 is the first release that accepts the SPDX string form of `license` below.
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "reliadl"
-version = "0.3.0"
+dynamic = ["version"]
 description = "Production-grade, fault-tolerant parallel file downloader with per-chunk SHA-256 cryptographic verification."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -29,12 +30,27 @@ dependencies = [
     "structlog>=26.1.0",
     "jsonschema>=4.26.0",
     "cryptography>=50.0.1",
-    "httpx>=0.28.1"
+    "httpx>=0.28.1",
+    "rich>=15.0.0"
 ]
 
 [project.optional-dependencies]
 http2 = ["httpx[http2]>=0.28.1"]
 socks = ["httpx[socks]>=0.28.1"]
+# Tracing over OTLP/HTTP; see docs/OBSERVABILITY.md.
+otel = ["opentelemetry-sdk>=1.27", "opentelemetry-exporter-otlp-proto-http>=1.27"]
+# The tools CI runs, so `pip install -e .[dev]` reproduces it locally.
+dev = [
+    "build",
+    "mypy",
+    "pip-audit",
+    "pyinstaller",
+    "pytest",
+    "pytest-cov",
+    "reliadl[otel]",
+    "ruff",
+    "twine",
+]
 
 [project.scripts]
 reliadl = "reliadl.cli:main"
@@ -45,6 +61,9 @@ Documentation = "https://github.com/PxA-Labs/ReliaDL#readme"
 Repository = "https://github.com/PxA-Labs/ReliaDL.git"
 Issues = "https://github.com/PxA-Labs/ReliaDL/issues"
 Discussions = "https://github.com/PxA-Labs/ReliaDL/discussions"
+
+[tool.setuptools.dynamic]
+version = { attr = "reliadl._version.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -58,9 +77,6 @@ reliadl = ["default_config.yaml", "py.typed"]
 # previously passed flags inline and ended both mypy and pip-audit with
 # `|| true`, which meant neither could ever fail a build: a CLI subcommand
 # calling a method that does not exist shipped and stayed broken.
-
-[project.optional-dependencies.dev]
-# Declared so `pip install -e .[dev]` reproduces CI locally.
 
 [tool.ruff]
 line-length = 120

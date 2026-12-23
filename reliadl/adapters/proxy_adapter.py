@@ -342,6 +342,7 @@ def open_http_connect_tunnel(
     try:
         connection.sendall(request)
         response = read_until_blank_line(connection, proxy_url=url)
+        status, reason = _parse_status_line(response, url)
     except ProxyError:
         connection.close()
         raise
@@ -351,7 +352,6 @@ def open_http_connect_tunnel(
             f"CONNECT exchange with proxy failed: {error}", proxy_url=url
         ) from error
 
-    status, reason = _parse_status_line(response, url)
     if status == 407:
         connection.close()
         raise ProxyAuthenticationError(

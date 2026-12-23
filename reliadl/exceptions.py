@@ -460,6 +460,10 @@ class StorageError(ReliaDLError):
         super().__init__(message, context=ctx, **kwargs)
 
 
+class TargetBusyError(StorageError):
+    """Raised when another session is already working on the same output file."""
+
+
 class DiskFullError(StorageError):
     """Raised when disk space is insufficient for chunk or whole-file writes."""
 

@@ -15,8 +15,9 @@ import shutil
 import struct
 import sys
 import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Iterator, Optional, Union
 
 from reliadl.exceptions import (
     AllocationError,
@@ -92,6 +93,10 @@ class SparseFileWriter:
         self._total_size = total_size
         self._strategy = AllocationStrategy(strategy) if isinstance(strategy, str) else strategy
         self._lock = threading.Lock()
+        # Counts the calls that are using the descriptor, so close() can wait for
+        # them. It is held only to update the count, never during I/O.
+        self._users_changed = threading.Condition()
+        self._users = 0
         self._fd: Optional[int] = None
         self._is_closed = False
         self._preallocated = False
@@ -174,17 +179,14 @@ class SparseFileWriter:
     @property
     def current_size(self) -> int:
         """Current logical size of the target file in bytes."""
-        self._ensure_open()
-        assert self._fd is not None
-        return os.fstat(self._fd).st_size
+        with self._descriptor() as fd:
+            return os.fstat(fd).st_size
 
     @property
     def allocated_blocks(self) -> Optional[int]:
         """Number of 512-byte blocks allocated on disk, if reported by filesystem."""
-        self._ensure_open()
-        assert self._fd is not None
-        stat = os.fstat(self._fd)
-        return getattr(stat, "st_blocks", None)
+        with self._descriptor() as fd:
+            return getattr(os.fstat(fd), "st_blocks", None)
 
     @property
     def allocated_bytes(self) -> Optional[int]:
@@ -331,6 +333,27 @@ class SparseFileWriter:
                 path=str(self._target_path),
             )
 
+    @contextmanager
+    def _descriptor(self) -> Iterator[int]:
+        """
+        Lend out the descriptor, which stays valid until the block ends.
+
+        The operating system reuses descriptor numbers. A write that read
+        ``self._fd`` just before close() could otherwise land in whichever file
+        was opened next.
+        """
+        with self._users_changed:
+            self._ensure_open()
+            assert self._fd is not None
+            fd = self._fd
+            self._users += 1
+        try:
+            yield fd
+        finally:
+            with self._users_changed:
+                self._users -= 1
+                self._users_changed.notify_all()
+
     def write_at(
         self,
         offset: int,
@@ -353,9 +376,10 @@ class SparseFileWriter:
             StorageError: If the writer is closed or bounds are exceeded.
             DiskFullError: If the disk runs out of space during writing.
         """
-        self._ensure_open()
-        assert self._fd is not None
+        with self._descriptor() as fd:
+            return self._write_at(fd, offset, data)
 
+    def _write_at(self, fd: int, offset: int, data: Union[bytes, bytearray, memoryview]) -> int:
         if offset < 0:
             raise StorageError(
                 f"Negative offset {offset} is not allowed",
@@ -380,7 +404,7 @@ class SparseFileWriter:
             while bytes_written < length:
                 try:
                     chunk_written = os.pwrite(
-                        self._fd,
+                        fd,
                         view[bytes_written:],
                         offset + bytes_written,
                     )
@@ -404,11 +428,11 @@ class SparseFileWriter:
             # Fallback for systems lacking os.pwrite: locked seek + write
             with self._lock:
                 try:
-                    os.lseek(self._fd, offset, os.SEEK_SET)
+                    os.lseek(fd, offset, os.SEEK_SET)
                     bytes_written = 0
                     view = memoryview(data)
                     while bytes_written < length:
-                        chunk_written = os.write(self._fd, view[bytes_written:])
+                        chunk_written = os.write(fd, view[bytes_written:])
                         if chunk_written == 0:
                             raise StorageError(
                                 f"Zero bytes written at offset {offset + bytes_written}",
@@ -473,9 +497,10 @@ class SparseFileWriter:
         Returns:
             Bytes read.
         """
-        self._ensure_open()
-        assert self._fd is not None
+        with self._descriptor() as fd:
+            return self._read_at(fd, offset, length)
 
+    def _read_at(self, fd: int, offset: int, length: int) -> bytes:
         if offset < 0 or length < 0:
             raise StorageError(
                 f"Invalid read parameters: offset={offset}, length={length}",
@@ -487,7 +512,7 @@ class SparseFileWriter:
 
         if hasattr(os, "pread"):
             try:
-                return os.pread(self._fd, length, offset)
+                return os.pread(fd, length, offset)
             except OSError as err:
                 raise StorageError(
                     f"pread failed at offset {offset}: {err}",
@@ -496,10 +521,10 @@ class SparseFileWriter:
         else:
             with self._lock:
                 try:
-                    os.lseek(self._fd, offset, os.SEEK_SET)
+                    os.lseek(fd, offset, os.SEEK_SET)
                     result = bytearray()
                     while len(result) < length:
-                        chunk = os.read(self._fd, length - len(result))
+                        chunk = os.read(fd, length - len(result))
                         if not chunk:
                             break
                         result.extend(chunk)
@@ -512,10 +537,9 @@ class SparseFileWriter:
 
     def sync(self) -> None:
         """Flush and synchronize all file data and metadata to permanent storage."""
-        self._ensure_open()
-        assert self._fd is not None
         try:
-            os.fsync(self._fd)
+            with self._descriptor() as fd:
+                os.fsync(fd)
         except OSError as err:
             raise StorageError(
                 f"fsync failed on {self._target_path}: {err}",
@@ -571,11 +595,17 @@ class SparseFileWriter:
         return True
 
     def close(self) -> None:
-        """Synchronize and close the file descriptor."""
-        with self._lock:
-            if self._is_closed:
-                return
+        """
+        Synchronize and close the file descriptor.
+
+        Refuses new calls at once and blocks until those in progress are done, so
+        nothing uses the descriptor after this returns. Call it from a thread
+        when an event loop must not wait.
+        """
+        with self._users_changed:
             self._is_closed = True
+            while self._users:
+                self._users_changed.wait()
             if self._fd is not None:
                 try:
                     os.fsync(self._fd)

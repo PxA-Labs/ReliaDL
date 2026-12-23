@@ -14,6 +14,8 @@ Output: dist/reliadl  (or dist/reliadl.exe on Windows)
 import sys
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_submodules
+
 # Resolve paths relative to the spec file
 REPO_ROOT = Path(SPECPATH)  # noqa: F821 — SPECPATH injected by PyInstaller
 SRC_DIR = REPO_ROOT / "reliadl"
@@ -52,6 +54,9 @@ a = Analysis(
         # yaml C extension (optional, graceful fallback if absent)
         "yaml",
         "_yaml",
+        # progress display; rich loads its Unicode width tables by computed name
+        "rich",
+        *collect_submodules("rich._unicode_data"),
     ],
 
     hookspath=[],

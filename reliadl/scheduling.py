@@ -74,6 +74,118 @@ class MirrorSelection:
         return None if self.request is None else self.request.mirror
 
 
+@dataclass(frozen=True)
+class SchedulingPolicy:
+    """
+    What a session will actually do, as opposed to what was asked for.
+
+    ``warnings`` names every setting that was supplied but cannot apply, so no
+    front end has to work that out again. Mirror URLs are left out of
+    :meth:`as_dict` because signed URLs carry credentials in their query string.
+    """
+
+    adaptive_chunks: bool = False
+    mirrors: tuple[str, ...] = ()  # alternatives to the origin that are routed to
+    manifest: bool = False
+    sub_block_repair: bool = False
+    warnings: tuple[str, ...] = ()
+    # A resume whose state file already plans every byte: nothing is left to size.
+    layout_final: bool = False
+    # The origin has no usable byte ranges: one plain GET, nothing to schedule.
+    single_stream: bool = False
+
+    @property
+    def adaptive_mirrors(self) -> bool:
+        return bool(self.mirrors)
+
+    @property
+    def chunk_plan(self) -> str:
+        if self.single_stream:
+            return "single-stream"
+        if self.manifest:
+            return "manifest"
+        return "adaptive" if self.adaptive_chunks else "fixed"
+
+    def describe(self) -> str:
+        routing = (
+            f"routed across {len(self.mirrors) + 1} endpoints" if self.mirrors else "origin only"
+        )
+        repair = "on" if self.sub_block_repair else "off"
+        return f"chunks={self.chunk_plan}, mirrors={routing}, sub-block repair={repair}"
+
+    def as_dict(self) -> dict:
+        return {
+            "chunk_plan": self.chunk_plan,
+            "adaptive_mirrors": self.adaptive_mirrors,
+            "endpoints": len(self.mirrors) + 1,
+            "sub_block_repair": self.sub_block_repair,
+        }
+
+
+def alternative_mirrors(origin_url: str, mirrors: Sequence[str]) -> tuple[str, ...]:
+    """The configured URLs that offer somewhere other than the origin to go."""
+    return tuple(m for m in mirrors if m and m != origin_url)
+
+
+def resolve_policy(
+    *,
+    origin_url: str,
+    adaptive_chunks: bool,
+    adaptive_mirrors: bool,
+    mirrors: Sequence[str],
+    manifest: bool = False,
+    sub_block_repair: bool = False,
+) -> SchedulingPolicy:
+    """Reduce requested settings to the ones that can have an effect."""
+    others = alternative_mirrors(origin_url, mirrors)
+    warnings = []
+    if adaptive_chunks and manifest:
+        warnings.append(
+            "Adaptive chunk sizing has no effect with a manifest: "
+            "its digests fix the chunk boundaries."
+        )
+    if adaptive_mirrors and not others:
+        warnings.append(
+            "Adaptive mirror routing has no effect: no mirror other than the source URL is configured."
+        )
+    if others and not adaptive_mirrors:
+        warnings.append(
+            "Configured mirrors are ignored because adaptive mirror routing is off."
+        )
+    return SchedulingPolicy(
+        adaptive_chunks=bool(adaptive_chunks) and not manifest,
+        mirrors=others if adaptive_mirrors else (),
+        manifest=manifest,
+        sub_block_repair=sub_block_repair,
+        warnings=tuple(warnings),
+    )
+
+
+def single_stream_policy(
+    *,
+    origin_url: str,
+    adaptive_chunks: bool,
+    adaptive_mirrors: bool,
+    mirrors: Sequence[str],
+    manifest: bool,
+) -> SchedulingPolicy:
+    """The policy left when the origin cannot serve byte ranges, naming what is lost."""
+    warnings = [
+        "The server does not offer usable byte ranges: downloading over a single connection, "
+        "so worker and chunk-size settings do not apply and an interrupted download cannot be resumed."
+    ]
+    if adaptive_chunks:
+        warnings.append("Adaptive chunk sizing has no effect on a single stream.")
+    if adaptive_mirrors or alternative_mirrors(origin_url, mirrors):
+        warnings.append("Configured mirrors are not used: a single stream comes from the source URL only.")
+    if manifest:
+        warnings.append(
+            "The manifest is used only to check the size and SHA-256 of the whole file; "
+            "a corrupt block cannot be located or repaired."
+        )
+    return SchedulingPolicy(manifest=manifest, single_stream=True, warnings=tuple(warnings))
+
+
 def derive_mirror_id(url: str, index: int) -> str:
     """
     Stable identifier for a mirror URL.
@@ -132,7 +244,7 @@ class TransferScheduler:
             )
 
         self._dispatcher: Optional[MirrorDispatcher] = None
-        urls = [origin_url, *[m for m in mirrors if m and m != origin_url]]
+        urls = [origin_url, *alternative_mirrors(origin_url, mirrors)]
         # Routing needs somewhere to route to. With a single endpoint the bandit
         # would degenerate harmlessly, but the circuit breaker would not: it
         # exists to divert traffic away from an unhealthy mirror, and with no
@@ -254,32 +366,24 @@ class TransferScheduler:
         self._planner.rewind_to(shrunk.end_byte + 1, spec.index + 1)
         return shrunk
 
-    def disable_planning(self) -> None:
+    def advance_to(self, offset: int, next_index: int) -> None:
         """
-        Stop issuing chunks, because something else owns the partition.
+        Start planning where an earlier session's partition ends.
 
-        A manifest's hashes are computed over its own chunk boundaries, so when
-        one is supplied it defines the partition and the planner must not add to
-        it. Mirror routing and metrics collection are unaffected.
+        Resume must not re-plan bytes the state file already describes. The
+        cursor is set exactly rather than replayed: the earlier boundaries were
+        chosen from measurements that are gone, so a replay would overshoot them
+        and leave a hole in the file.
         """
-        self._adaptive_chunks = False
-        self._planner = None
-
-    def advance_to(self, offset: int) -> None:
-        """
-        Skip the planner past a region an earlier session already partitioned.
-
-        Resume must not re-plan bytes the state file already describes, or the
-        two partitions would disagree and the same bytes would be fetched under
-        two different chunk indices. The planner is replayed forward rather than
-        mutated, so its index and offset stay consistent with each other.
-        """
-        if not self._adaptive_chunks or self._planner is None or offset <= 0:
+        if self._planner is None:
             return
         with self._lock:
-            while not self._planner.is_exhausted and self._planner.next_offset < offset:
-                if self._planner.next_chunk(None) is None:
-                    break
+            self._planner = DynamicChunkPlanner(
+                file_size=self._file_size,
+                controller=self._planner.controller,
+                start_offset=offset,
+                start_index=next_index,
+            )
 
     @property
     def planning_exhausted(self) -> bool:

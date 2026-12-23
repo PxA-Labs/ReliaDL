@@ -9,7 +9,7 @@
 ## 1. Overview
 
 ChunkGuard is designed with cloud-native, enterprise-grade observability and monitoring across three telemetry pillars:
-1. **Metrics**: Real-time Prometheus metrics for scrapers and Prometheus Pushgateway.
+1. **Metrics**: Prometheus metrics served over HTTP for a scraper.
 2. **Distributed Tracing**: OpenTelemetry (OTel) instrumentation for end-to-end distributed tracing across microservices.
 3. **Structured Logging**: JSON-formatted log streams compatible with Datadog, Elasticsearch/Logstash/Kibana (ELK), Splunk, and AWS CloudWatch.
 
@@ -23,7 +23,7 @@ ChunkGuard is designed with cloud-native, enterprise-grade observability and mon
          ▼                           ▼                           ▼
 ┌───────────────────┐       ┌───────────────────┐       ┌───────────────────┐
 │ Prometheus Metrics│       │  OpenTelemetry    │       │ Structured JSON   │
-│ (Port 9100 / Push)│       │  (OTLP Exporter)  │       │ Logs (structlog)  │
+│   (HTTP scrape)   │       │  (OTLP Exporter)  │       │ Logs (structlog)  │
 └────────┬──────────┘       └────────┬──────────┘       └────────┬──────────┘
          │                           │                           │
          ▼                           ▼                           ▼
@@ -36,15 +36,8 @@ ChunkGuard is designed with cloud-native, enterprise-grade observability and mon
 
 ### 2.1 Metrics Catalog
 
-> **Status: Library, not wired.** `DownloadMetrics` is implemented and
-> unit-tested, but `download_engine.py` never instantiates it, so a running
-> transfer increments nothing. A `MetricsServer` started today serves these
-> names with zero values indefinitely. The catalog below is what *would* be
-> exported once the engine is wired to it; treat it as a specification, not as
-> something you can scrape and alert on. Wiring it is tracked as outstanding
-> work — it belongs on the per-chunk completion path, which is also the path
-> that previously carried a per-chunk `fsync` regression, so it needs a
-> before/after measurement rather than a quick patch.
+The download engine feeds these when it is given a `DownloadMetrics`, which the
+`--metrics-port` option of `download` and `resume` does for you.
 
 These are the metrics `DownloadMetrics` actually registers. The list is
 deliberately short, and it is the complete set — a dashboard or alert rule built
@@ -68,61 +61,114 @@ it silently breaks every existing dashboard and recording rule. Pass
 document described labels such as `status`, `download_id` and `mount_point`;
 none are implemented, so no metric can be split by them.
 
-### 2.2 Exporter Configuration
+**When they change.** Bytes, duration, throughput and progress move when a chunk
+completes, not as its bytes arrive. A single-stream download (no byte ranges)
+counts as one chunk, though its progress ratio moves as data arrives; while the
+server has sent no length, the ratio stays 0 until the end. `bytes_downloaded`
+counts this process's transfer only: chunks a resume finds on disk are not
+counted, though they are in the progress ratio. The two histograms have no series
+until a chunk completes.
 
-ReliaDL exposes an embedded HTTP metrics endpoint. There is no Pushgateway
-support — an earlier revision of this document described a `mode` switch and a
-`pushgateway` block, and neither key is read by the configuration loader.
+### 2.2 Serving them
 
-```yaml
-# reliadl.yaml
-telemetry:
-  metrics:
-    enabled: true
-    listen_host: "0.0.0.0"
-    listen_port: 9100
-    path: "/metrics"
+```bash
+reliadl download --url https://example.com/file.iso --output file.iso --metrics-port 9100
+curl http://127.0.0.1:9100/metrics
+reliadl top --metrics-port 9100 --once
 ```
 
-The server itself is `MetricsServer` in `reliadl.telemetry`, started from the
-code performing the transfer; there is no `reliadl metrics` subcommand. See
-[DOCKER.md](DOCKER.md) section 4 for a worked example.
+The server listens on `127.0.0.1` only and closes when the command ends, so a
+scraper sees a download only while it runs, and may miss its last values. Port `0`
+picks a free port, which is printed. If the port cannot be bound the command
+stops before downloading anything.
+
+From Python, pass the metrics to the engine and serve them yourself:
+
+```python
+from reliadl.download_engine import DownloadEngine
+from reliadl.telemetry import DownloadMetrics, MetricsServer
+
+metrics = DownloadMetrics()
+with MetricsServer(metrics.registry, port=9100):
+    await DownloadEngine(metrics=metrics).download(url, "file.iso")
+```
+
+A scraper whose `Accept` header asks for `application/openmetrics-text` gets
+OpenMetrics 1.0.0; any other gets the Prometheus text format (0.0.4). If a metric
+cannot be recorded, one `metrics.error` warning is logged and the download carries
+on. There is no Pushgateway support, and the `telemetry.metrics` keys in the
+configuration file are not read.
 
 ---
 
 ## 3. OpenTelemetry (OTel) Distributed Tracing
 
-### 3.1 Trace Hierarchy
+### 3.1 Turning it on
 
-A complete ChunkGuard download produces a structured span hierarchy:
+Install the extra and name an OTLP collector in the standard environment variable:
 
-```
-[ Span: chunkguard.download ] (root)
-  │
-  ├── [ Span: chunkguard.metadata_fetch ] (HEAD request)
-  │
-  ├── [ Span: chunkguard.chunk_plan ] (Compute boundaries)
-  │
-  ├── [ Span: chunkguard.worker_pool ]
-  │     ├── [ Span: chunkguard.chunk_download (index=0) ]
-  │     │     ├── [ Span: http.range_get (bytes 0-8388607) ]
-  │     │     └── [ Span: hash.verify_stream ]
-  │     ├── [ Span: chunkguard.chunk_download (index=1) ]
-  │     └── [ Span: chunkguard.chunk_download (index=2) ]
-  │
-  ├── [ Span: chunkguard.assemble ] (Disk concatenation / sparse commit)
-  │
-  └── [ Span: chunkguard.whole_file_verify ] (Final SHA-256 pass)
+```bash
+pip install 'reliadl[otel]'
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
+    reliadl download --url https://example.com/file.iso --output file.iso
 ```
 
-### 3.2 Span Attributes Dictionary
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (a full URL, ending in `/v1/traces`) works
+too. Spans are sent over OTLP/HTTP (protobuf), normally port 4318; gRPC is not
+supported. The other standard `OTEL_*` variables that the OpenTelemetry SDK and
+this exporter read (headers, timeout, sampler, `OTEL_SERVICE_NAME`, which
+defaults to `reliadl`) apply as usual. The `telemetry.tracing` keys in the
+configuration file are not read.
 
-* `chunkguard.download_id`: UUIDv4 of the download session
-* `chunkguard.file_size_bytes`: Total byte size of the target resource
-* `chunkguard.chunk_index`: Zero-based index of the specific chunk
-* `chunkguard.byte_range`: String range (e.g. `bytes=8388608-16777215`)
-* `chunkguard.sha256_computed`: Computed 64-character hex digest
-* `chunkguard.retry_count`: Attempt number for the given chunk
+A library caller can instead pass `tracer_provider=` or `tracer=` to
+`DownloadEngine`, and then owns flushing and shutting it down. ReliaDL never
+installs a global tracer provider. If the application has an active span,
+`download.session` becomes its child.
+
+Without an endpoint or a passed tracer, OpenTelemetry is not imported and nothing
+is traced. With an endpoint but without the extra, one warning is logged and the
+download carries on.
+
+### 3.2 Collector problems
+
+Spans are exported in the background. At the end of each download ReliaDL waits
+at most **2 seconds** for the rest to be sent, so an unreachable or slow
+collector adds up to 2 seconds per download, logs `tracing.flush_timeout`, and
+spans not sent by then may be lost. The exporter's own error messages are limited
+to one a minute. A very large download can also outrun the SDK's span queue
+(`OTEL_BSP_MAX_QUEUE_SIZE`), which drops spans.
+
+### 3.3 Span hierarchy
+
+```
+download.session                 one download() or resume() call
+  └── download.worker            one per parallel worker
+        └── download.chunk       one per attempt at a chunk
+              └── storage.write  one per buffered write to the .part file
+```
+
+A retried chunk has one `download.chunk` span per attempt. A single-stream
+download (server without byte ranges) has one worker, and one chunk span per
+attempt covering the whole file. The probe request has no span of its own.
+`storage.write` includes the wait for a free thread.
+
+### 3.4 Attributes and status
+
+| Span | Attributes |
+|---|---|
+| `download.session` | `server.address`, `reliadl.download.id`, `reliadl.download.mode` (`parallel` or `single-stream`), `reliadl.download.resumed`, `reliadl.file.size`, `reliadl.file.hash_verification` |
+| `download.worker` | `reliadl.worker.index` |
+| `download.chunk` | `reliadl.chunk.index`, `reliadl.chunk.byte_range` (`first-last`), `reliadl.chunk.attempt`, `server.address` (the host asked, which changes with the mirror), `http.response.status_code`, `reliadl.chunk.hash_verification` |
+| `storage.write` | `reliadl.write.offset`, `reliadl.write.bytes` |
+
+`hash_verification` is `passed`, `failed` or `not_checked`. A chunk is checked
+only when a manifest gives its digest; a single stream is checked as a whole file,
+on the session span. A span ends with status OK, or ERROR with the exception type
+as description and `error.type`. A cancelled span is ERROR with description
+`cancelled` and `reliadl.cancelled=true`.
+
+Spans carry host names only: never a URL, its path, query, fragment or
+credentials, and never an error message, which could quote them.
 
 ---
 
@@ -184,6 +230,10 @@ groups:
           description: "Chunks are completing slowly; check mirror health and bandwidth limits."
 ```
 
+`ReliaDLDownloadStalled` also fires for a healthy transfer whose single chunk, or
+single stream, takes longer than the window, because bytes are counted when it
+completes.
+
 **There is no integrity alert**, because no metric counts digest mismatches.
 `chunk_retries_total` rises when a chunk fails verification, but it rises for
 network failures too and cannot distinguish them. An integrity counter is the
@@ -195,8 +245,8 @@ an earlier revision of this document would never fire.
 
 ## 6. SRE Operational Runbook
 
-Until the engine is wired to `DownloadMetrics` (see section 2.1), these steps
-rely on logs and the CLI rather than on metrics.
+Metrics exist only while a download started with `--metrics-port` (or a caller's
+own server) is running, so these steps rely on logs and the CLI.
 
 ### 6.1 Diagnosing Stalled Downloads
 1. Inspect the log stream for `event="worker_timeout"` or HTTP 429 rate-limiting.

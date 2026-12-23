@@ -20,6 +20,10 @@ from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
+from unittest import mock
+
+import httpx
+from structlog.testing import capture_logs
 
 from reliadl.cli import main as cli_main
 from reliadl.download_engine import (
@@ -32,10 +36,15 @@ from reliadl.exceptions import (
     ClientError,
     DownloadCancelledError,
     FileHashMismatchError,
+    HTTPError,
+    NetworkError,
     PreconditionFailedError,
-    RangeNotSupportedError,
+    StorageError,
 )
-from reliadl.models import ChunkStatus, DownloadConfig, DownloadStatus, ProgressReport
+from reliadl.http_errors import transport_error
+from reliadl.models import ChunkStatus, DownloadConfig, DownloadState, DownloadStatus, ProgressReport
+from reliadl.settle import settle
+from reliadl.sparse_writer import SparseFileWriter
 from reliadl.state_manager import StateManager
 
 MB = 1024 * 1024
@@ -52,6 +61,10 @@ class _RangeServer(ThreadingHTTPServer):
         self.allow_head = True
         self.ranges = True
         self.chunk_delay = 0.0
+        self.head_length: Optional[int] = None  # a false Content-Length for HEAD
+        self.encoding: Optional[str] = None  # Content-Encoding of ranged replies
+        self.redirect_loop = False  # ranged GETs redirect to themselves
+        self.redirects = 0
         # start byte -> HTTP status to answer once, then serve normally
         self.fail_once: dict[int, int] = {}
         # ranged GETs at or beyond this offset wait until the gate opens
@@ -95,7 +108,10 @@ class _RangeHandler(BaseHTTPRequestHandler):
 
     def _send(self, status: int, body: bytes, head: bool, headers: Optional[dict[str, str]] = None) -> None:
         self.send_response(status)
-        self.send_header("Content-Length", str(len(body)))
+        length = len(body)
+        if head and self.server.head_length is not None:
+            length = self.server.head_length
+        self.send_header("Content-Length", str(length))
         for key, value in (headers or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -117,6 +133,11 @@ class _RangeHandler(BaseHTTPRequestHandler):
 
         start_s, _, end_s = range_header.split("=", 1)[1].partition("-")
         start, end = int(start_s), min(int(end_s), len(payload) - 1)
+
+        if srv.redirect_loop:
+            srv.redirects += 1
+            self._send(302, b"", head, {"Location": self.path})
+            return
 
         status = srv.fail_once.pop(start, None)
         if status is not None:
@@ -140,6 +161,8 @@ class _RangeHandler(BaseHTTPRequestHandler):
                 time.sleep(srv.chunk_delay)
             body = payload[start:end + 1]
             headers["Content-Range"] = f"bytes {start}-{end}/{len(payload)}"
+            if srv.encoding:
+                headers["Content-Encoding"] = srv.encoding
             self._send(206, body, head, headers)
             if not head and end > 0:
                 with srv._lock:
@@ -235,11 +258,11 @@ class TestDownload(DownloadEngineTestBase):
         await DownloadEngine(_config()).download(self.server.url, self.output)
         self.assertEqual(self.output.read_bytes(), self.payload)
 
-    async def test_server_without_ranges_is_rejected(self) -> None:
+    async def test_server_without_ranges_is_streamed(self) -> None:
         self.server.ranges = False
-        with self.assertRaises(RangeNotSupportedError):
-            await DownloadEngine(_config()).download(self.server.url, self.output)
-        self.assertFalse(self.output.exists())
+        result = await DownloadEngine(_config()).download(self.server.url, self.output)
+        self.assertTrue(result.single_stream)
+        self.assertEqual(self.output.read_bytes(), self.payload)
 
     async def test_transient_server_error_is_retried(self) -> None:
         self.server.fail_once = {2 * MB: 503, 4 * MB: 429}
@@ -348,6 +371,262 @@ class TestShutdownAndResume(DownloadEngineTestBase):
         self.assertEqual(state.chunks[0].status, ChunkStatus.COMPLETE)
 
 
+    async def test_resume_recovers_from_a_binary_damaged_state_file(self) -> None:
+        await self._interrupt_after_first_chunk()
+        self.server.gate.set()
+        self.server.gate_from = None
+        backup = self.state_path.with_name(self.state_path.name + ".bak")
+        self.assertTrue(backup.is_file())
+        self.state_path.write_bytes(b"\x00\xff\xfe\x80" * 64)
+
+        result = await DownloadEngine(_config()).resume(self.state_path)
+
+        self.assertEqual(result.file_hash, self.digest)
+        self.assertEqual(self.output.read_bytes(), self.payload)
+
+    async def test_a_recovery_that_cannot_be_written_back_keeps_the_backup(self) -> None:
+        await self._interrupt_after_first_chunk()
+        backup = self.state_path.with_name(self.state_path.name + ".bak")
+        good = backup.read_bytes()
+        self.state_path.write_bytes(b"\x00\xff")
+
+        with mock.patch("reliadl.state_manager.os.fsync", side_effect=OSError("no space")):
+            with self.assertRaises(StorageError):  # the session's own first save
+                await DownloadEngine(_config()).resume(self.state_path)
+
+        self.assertEqual(backup.read_bytes(), good)
+
+
+class TestProbeAndReplies(DownloadEngineTestBase):
+    async def test_a_false_zero_length_from_head_is_not_an_empty_file(self) -> None:
+        self.server.head_length = 0
+        result = await DownloadEngine(_config()).download(self.server.url, self.output)
+        self.assertEqual(result.file_size, self.payload_size)
+        self.assertEqual(self.output.read_bytes(), self.payload)
+
+    async def test_an_encoded_range_reply_is_refused(self) -> None:
+        self.server.encoding = "gzip"
+        with self.assertRaises(HTTPError) as caught:
+            await DownloadEngine(_config(max_parallel_workers=1)).download(self.server.url, self.output)
+        self.assertIn("Content-Encoding", str(caught.exception))
+        self.assertFalse(caught.exception.is_retryable)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(StateManager().load(self.state_path).completed_chunks, [])
+
+    async def test_an_identity_range_reply_is_accepted(self) -> None:
+        self.server.encoding = "identity"
+        await DownloadEngine(_config()).download(self.server.url, self.output)
+        self.assertEqual(self.output.read_bytes(), self.payload)
+
+    async def test_a_redirect_loop_is_not_retried(self) -> None:
+        self.server.redirect_loop = True
+        engine = DownloadEngine(_config(max_parallel_workers=1, max_redirects=2))
+        with self.assertRaises(NetworkError) as caught:
+            await engine.download(self.server.url, self.output)
+        self.assertFalse(caught.exception.is_retryable)
+        self.assertEqual(self.server.redirects, 3)  # one attempt: the request and two hops
+
+    def test_only_redirect_loops_lose_retryability(self) -> None:
+        url = "http://example.invalid/f"
+        self.assertFalse(transport_error(httpx.TooManyRedirects("loop"), url).is_retryable)
+        self.assertTrue(transport_error(httpx.ReadError("reset"), url).is_retryable)
+
+
+class TestFailingSync(DownloadEngineTestBase):
+    """A disk that fails fsync while a session is being torn down."""
+
+    def failing_sync(self, *failures: int):  # type: ignore[no-untyped-def]
+        """Fail the given calls (counted from 1), or every call when none is named."""
+        real = SparseFileWriter.sync
+        calls = []
+
+        def sync(writer: SparseFileWriter) -> None:
+            calls.append(None)
+            if not failures or len(calls) in failures:
+                raise StorageError("fsync failed: I/O error")
+            real(writer)
+
+        return mock.patch.object(SparseFileWriter, "sync", sync)
+
+    def engine(self, **settings: object) -> DownloadEngine:
+        values: dict[str, object] = dict(
+            max_parallel_workers=1, checkpoint_interval_chunks=1000, checkpoint_interval_seconds=3600.0
+        )
+        values.update(settings)
+        return DownloadEngine(_config(**values))
+
+    def statuses(self) -> list[bool]:
+        return [c.status == ChunkStatus.COMPLETE for c in StateManager().load(self.state_path).chunks]
+
+    async def test_the_original_error_survives_and_nothing_unsynced_is_claimed(self) -> None:
+        self.server.fail_once = {3 * MB: 404}
+        with self.failing_sync(), capture_logs() as logs:
+            with self.assertRaises(ClientError):
+                await self.engine().download(self.server.url, self.output)
+
+        self.assertIn("download.sync_failed", [entry["event"] for entry in logs])
+        self.assertEqual(self.statuses(), [False] * 6)
+        self.assertEqual(StateManager().load(self.state_path).status, DownloadStatus.FAILED)
+
+    async def test_after_a_failed_checkpoint_a_later_sync_is_not_trusted(self) -> None:
+        # Linux reports a write-back error once: the next fsync succeeds.
+        with self.failing_sync(3):
+            with self.assertRaises(StorageError):
+                await self.engine(checkpoint_interval_chunks=1).download(self.server.url, self.output)
+
+        self.assertEqual(self.statuses(), [True, True, False, False, False, False])
+
+    async def test_no_checkpoint_is_saved_after_a_failed_sync(self) -> None:
+        # Another worker can be waiting to checkpoint when the first one fails.
+        engine = self.engine(checkpoint_interval_chunks=1)
+        state = DownloadState(
+            download_id="d", url=self.server.url, target_path=str(self.output), file_size=MB,
+            chunks=plan_chunks(MB, MB),
+        )
+        state.chunks[0].mark_complete("0" * 64)
+        with SparseFileWriter(self.tmp / "f.part", MB) as writer:
+            with self.failing_sync(1):
+                with self.assertRaises(StorageError):
+                    await engine._maybe_checkpoint(state, self.state_path, writer, force=True)
+                await engine._maybe_checkpoint(state, self.state_path, writer, force=True)
+
+            self.assertFalse(self.state_path.exists())
+
+    async def test_chunks_of_an_earlier_session_stay_claimed(self) -> None:
+        self.server.fail_once = {2 * MB: 404}
+        with self.assertRaises(ClientError):
+            await self.engine().download(self.server.url, self.output)
+        self.server.fail_once = {4 * MB: 404}
+
+        with self.failing_sync():
+            with self.assertRaises(ClientError):
+                await self.engine().resume(self.state_path)
+
+        self.assertEqual(self.statuses(), [True, True, False, False, False, False])
+
+    async def test_an_interrupted_session_still_reports_the_interruption(self) -> None:
+        self.server.gate_from = MB
+        engine = self.engine()
+        engine._progress_callback = lambda r: r.chunks_complete and engine.request_shutdown()
+        with self.failing_sync():
+            with self.assertRaises(DownloadCancelledError):
+                await asyncio.wait_for(engine.download(self.server.url, self.output), timeout=10)
+
+        self.assertEqual(self.statuses(), [False] * 6)
+
+
+class TestCheckpointClaims(DownloadEngineTestBase):
+    async def test_a_chunk_finishing_during_the_fsync_waits_for_the_next_checkpoint(self) -> None:
+        syncing, release = threading.Event(), threading.Event()
+        real = SparseFileWriter.sync
+
+        def held(writer: SparseFileWriter) -> None:
+            syncing.set()
+            release.wait(10)
+            real(writer)
+
+        engine = DownloadEngine(_config())
+        state = DownloadState(
+            download_id="d", url=self.server.url, target_path=str(self.output), file_size=2 * MB,
+            chunks=plan_chunks(2 * MB, MB),
+        )
+        state.chunks[0].mark_complete("0" * 64)
+        with SparseFileWriter(self.tmp / "f.part", 2 * MB) as writer:
+            with mock.patch.object(SparseFileWriter, "sync", held):
+                checkpoint = asyncio.create_task(
+                    engine._maybe_checkpoint(state, self.state_path, writer, force=True)
+                )
+                self.assertTrue(await asyncio.to_thread(syncing.wait, 10))
+                state.chunks[1].mark_complete("1" * 64)
+                release.set()
+                await checkpoint
+
+            saved = StateManager().load(self.state_path)
+            self.assertEqual(
+                [c.status for c in saved.chunks], [ChunkStatus.COMPLETE, ChunkStatus.PENDING]
+            )
+            self.assertIsNone(saved.chunks[1].computed_hash)
+            self.assertEqual(state.chunks[1].status, ChunkStatus.COMPLETE)  # the session keeps it
+
+            await engine._maybe_checkpoint(state, self.state_path, writer, force=True)
+            self.assertEqual(len(StateManager().load(self.state_path).completed_chunks), 2)
+
+
+class TestFailingSaveAtTeardown(DownloadEngineTestBase):
+    """The state cannot be saved while a session winds down."""
+
+    def failing_save(self):  # type: ignore[no-untyped-def]
+        real = StateManager.save
+
+        def save(manager, state, state_path=None, **kwargs):  # type: ignore[no-untyped-def]
+            if state.status in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
+                raise StorageError("disk full")
+            return real(manager, state, state_path, **kwargs)
+
+        return mock.patch.object(StateManager, "save", save)
+
+    async def test_the_original_error_is_not_replaced(self) -> None:
+        self.server.fail_once = {0: 404}
+        with self.failing_save(), capture_logs() as logs:
+            with self.assertRaises(ClientError):
+                await DownloadEngine(_config(max_parallel_workers=1)).download(self.server.url, self.output)
+        self.assertIn("download.save_failed", [entry["event"] for entry in logs])
+
+    async def test_a_cancellation_is_not_replaced(self) -> None:
+        self.server.gate_from = 0
+        with self.failing_save(), capture_logs() as logs:
+            task = asyncio.create_task(DownloadEngine(_config()).download(self.server.url, self.output))
+
+            async def saved_once() -> None:
+                while not self.state_path.exists() and not task.done():
+                    await asyncio.sleep(0.02)
+
+            await asyncio.wait_for(saved_once(), timeout=10)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertIn("download.save_failed", [entry["event"] for entry in logs])
+
+    async def test_a_requested_stop_reports_that_the_state_was_not_saved(self) -> None:
+        self.server.gate_from = MB
+        engine: DownloadEngine
+        engine = DownloadEngine(
+            _config(max_parallel_workers=1),
+            progress_callback=lambda r: r.chunks_complete and engine.request_shutdown(),
+        )
+        with self.failing_save():
+            with self.assertRaisesRegex(StorageError, "disk full"):
+                await asyncio.wait_for(engine.download(self.server.url, self.output), timeout=10)
+
+
+class TestSettle(unittest.IsolatedAsyncioTestCase):
+    async def _cancelled(self, error: Optional[Exception]) -> list:
+        release = asyncio.Event()
+
+        async def teardown() -> None:
+            await release.wait()
+            if error:
+                raise error
+
+        task = asyncio.create_task(settle(teardown()))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.sleep(0.01)
+        release.set()
+        with capture_logs() as logs:
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        return logs
+
+    async def test_a_failure_dropped_for_a_cancellation_is_logged(self) -> None:
+        logs = await self._cancelled(StorageError("could not save the state"))
+        self.assertEqual([entry["event"] for entry in logs], ["settle.failure_dropped"])
+        self.assertIn("could not save the state", logs[0]["error"])
+
+    async def test_nothing_is_logged_when_the_work_succeeded(self) -> None:
+        self.assertEqual(await self._cancelled(None), [])
+
+
 class TestCli(DownloadEngineTestBase):
     payload_size = 2 * MB + 7
 
@@ -368,8 +647,9 @@ class TestCli(DownloadEngineTestBase):
         self.assertEqual(self.output.read_bytes(), self.payload)
 
     def test_download_command_reports_errors(self) -> None:
-        self.server.ranges = False
-        code, out = self._run("download", "--url", self.server.url, "-o", str(self.output))
+        code, out = self._run(
+            "download", "--url", self.server.url, "-o", str(self.output), "--sha256", "00" * 32
+        )
         self.assertEqual(code, 1)
         self.assertIn("[ERROR]", out)
 
