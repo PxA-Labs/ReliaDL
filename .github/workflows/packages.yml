@@ -16,9 +16,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release Tag (e.g. v0.3.0)'
-        required: true
-        default: 'v0.3.0'
+        description: 'Release tag, e.g. v1.2.3 (empty: use the version in reliadl/_version.py)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -112,7 +112,7 @@ jobs:
             VERSION="${{ github.event.inputs.release_tag }}"
             VERSION="${VERSION#v}"
           else
-            VERSION="0.3.0"
+            VERSION="$(python3 -c 'import runpy; print(runpy.run_path("reliadl/_version.py")["__version__"])')"
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
