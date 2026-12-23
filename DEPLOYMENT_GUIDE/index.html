@@ -26,14 +26,15 @@
 </span><span id=__span-4-4><a id=__codelineno-4-4 name=__codelineno-4-4 href=#__codelineno-4-4></a>jsonschema&gt;=4.26.0        # Manifest schema validation
 </span><span id=__span-4-5><a id=__codelineno-4-5 name=__codelineno-4-5 href=#__codelineno-4-5></a>cryptography&gt;=50.0.1      # Ed25519 manifest signatures
 </span><span id=__span-4-6><a id=__codelineno-4-6 name=__codelineno-4-6 href=#__codelineno-4-6></a>httpx&gt;=0.28.1             # HTTP client
-</span><span id=__span-4-7><a id=__codelineno-4-7 name=__codelineno-4-7 href=#__codelineno-4-7></a>
-</span><span id=__span-4-8><a id=__codelineno-4-8 name=__codelineno-4-8 href=#__codelineno-4-8></a># Optional extras
-</span><span id=__span-4-9><a id=__codelineno-4-9 name=__codelineno-4-9 href=#__codelineno-4-9></a>httpx[http2]              # `pip install reliadl[http2]`, for HTTP/2
-</span><span id=__span-4-10><a id=__codelineno-4-10 name=__codelineno-4-10 href=#__codelineno-4-10></a>httpx[socks]              # `pip install reliadl[socks]`, for SOCKS5 proxies
-</span><span id=__span-4-11><a id=__codelineno-4-11 name=__codelineno-4-11 href=#__codelineno-4-11></a>
-</span><span id=__span-4-12><a id=__codelineno-4-12 name=__codelineno-4-12 href=#__codelineno-4-12></a># The CLI uses stdlib argparse, disk I/O is offloaded with asyncio.to_thread,
-</span><span id=__span-4-13><a id=__codelineno-4-13 name=__codelineno-4-13 href=#__codelineno-4-13></a># and progress is printed directly; click, aiofiles and rich are not used.
-</span><span id=__span-4-14><a id=__codelineno-4-14 name=__codelineno-4-14 href=#__codelineno-4-14></a># This list mirrors requirements.txt -- change both together.
+</span><span id=__span-4-7><a id=__codelineno-4-7 name=__codelineno-4-7 href=#__codelineno-4-7></a>rich&gt;=15.0.0              # Download progress display
+</span><span id=__span-4-8><a id=__codelineno-4-8 name=__codelineno-4-8 href=#__codelineno-4-8></a>
+</span><span id=__span-4-9><a id=__codelineno-4-9 name=__codelineno-4-9 href=#__codelineno-4-9></a># Optional extras
+</span><span id=__span-4-10><a id=__codelineno-4-10 name=__codelineno-4-10 href=#__codelineno-4-10></a>httpx[http2]              # `pip install reliadl[http2]`, for HTTP/2
+</span><span id=__span-4-11><a id=__codelineno-4-11 name=__codelineno-4-11 href=#__codelineno-4-11></a>httpx[socks]              # `pip install reliadl[socks]`, for SOCKS5 proxies
+</span><span id=__span-4-12><a id=__codelineno-4-12 name=__codelineno-4-12 href=#__codelineno-4-12></a>
+</span><span id=__span-4-13><a id=__codelineno-4-13 name=__codelineno-4-13 href=#__codelineno-4-13></a># The CLI uses stdlib argparse and disk I/O is offloaded with asyncio.to_thread;
+</span><span id=__span-4-14><a id=__codelineno-4-14 name=__codelineno-4-14 href=#__codelineno-4-14></a># click and aiofiles are not used.
+</span><span id=__span-4-15><a id=__codelineno-4-15 name=__codelineno-4-15 href=#__codelineno-4-15></a># This list mirrors requirements.txt -- change both together.
 </span></code></pre></div> <hr> <h2 id=3-configuration>3. Configuration<a class=headerlink href=#3-configuration title="Permanent link">&para;</a></h2> <h3 id=31-configuration-file-locations>3.1 Configuration File Locations<a class=headerlink href=#31-configuration-file-locations title="Permanent link">&para;</a></h3> <p>Checked in order (first found wins):</p> <ol> <li><code>--config</code> CLI flag</li> <li><code>RELIADL_CONFIG</code> environment variable</li> <li><code>./ReliaDL.yaml</code> (current directory)</li> <li><code>~/.config/ReliaDL/config.yaml</code> (user config)</li> <li>Built-in defaults</li> </ol> <h3 id=32-production-configuration-example>3.2 Production Configuration Example<a class=headerlink href=#32-production-configuration-example title="Permanent link">&para;</a></h3> <div class="language-yaml highlight"><pre><span></span><code><span id=__span-5-1><a id=__codelineno-5-1 name=__codelineno-5-1 href=#__codelineno-5-1></a><span class=c1># /etc/ReliaDL/config.yaml — Production Configuration</span>
 </span><span id=__span-5-2><a id=__codelineno-5-2 name=__codelineno-5-2 href=#__codelineno-5-2></a>
 </span><span id=__span-5-3><a id=__codelineno-5-3 name=__codelineno-5-3 href=#__codelineno-5-3></a><span class=nt>download</span><span class=p>:</span>
