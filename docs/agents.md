@@ -34,6 +34,18 @@ Mem0 provides an intelligent, self-improving memory layer for AI agents. It stor
 
 ---
 
+## Never Commit a Secret
+
+A real Mem0 key was once committed to this file and is still in the repository's history (see the [incident record](SECURITY.md#7-incident-record)). These rules apply to developers and AI agents alike:
+
+*   Read keys from environment variables or a secret manager. Never write one into code, configuration, documentation, a commit message, an issue or a log.
+*   In examples use an obvious placeholder such as `<YOUR_MEM0_API_KEY>` or `m0-your-key-here`, never a real key, not even a partly masked or expired one.
+*   Do not send secrets to Mem0 as memory content.
+*   Before committing, run `python scripts/check_secrets.py` (Mem0 keys in tracked files). CI also runs gitleaks over the files, the commit history and the built packages.
+*   If a key is committed or pasted anywhere, revoke it first. Deleting it in a later commit does not remove it from history.
+
+---
+
 ## Configuration & API Keys
 
 To connect to the Mem0 Platform, you need a Mem0 API key.
@@ -122,5 +134,5 @@ memory.add("Prefers chunk size 16MB", user_id="user_1")
 ## Best Practices for AI Agents
 
 1. **Clean Inputs**: When adding to memory, send structured messages (roles: `user`/`assistant`/`system`) rather than raw raw logs, to enable clean fact extraction.
-2. **Key Rotation**: Never hardcode API keys in code or commit them to the repository. Always use environment variables or secret vaults.
+2. **Secrets**: Follow [Never Commit a Secret](#never-commit-a-secret).
 3. **Session Filtering**: Use `user_id` or `session_id` tags to partition memories and prevent cross-user data leakage.
